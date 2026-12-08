@@ -9,3 +9,8 @@ gunicorn>=21.2 ; sys_platform != "win32"
 # Only needed if you set [Audit] sheet_id + service_account_file in config.ini.
 google-api-python-client>=2.100
 google-auth>=2.23
+
+# Optional: shared database (AWS Aurora / RDS MySQL) for history and saved changes.
+# Only needed if you set a [Database] section in config.ini.
+sqlalchemy>=2.0,<3
+pymysql>=1.1

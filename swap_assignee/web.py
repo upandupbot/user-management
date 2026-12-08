@@ -80,6 +80,7 @@ from .audit import (
 )
 from .sheets_sink import build_sheet_sink
 from .cover_store import build_cover_store
+from .db_store import build_db_stores
 
 
 log = logging.getLogger("swap_assignee.web")
@@ -3426,7 +3427,7 @@ async function loadHistory() {
     fillHistoryOptions('historyUser', opts.users, 'Anyone');
     const changes = data.changes || [];
     renderChanges(changes, $('historyTbody'));
-    const sync = data.source === 'sheet'
+    const sync = (data.source === 'sheet' || data.source === 'database')
       ? 'shared team history'
       : (data.sheet_sync ? 'shared history unavailable right now, showing this server only'
                          : 'this server only, resets when it restarts');
@@ -3667,7 +3668,7 @@ async function openRecentModal() {
     const rows = data.records || [];
     const n = renderHistoryInto(rows, $('recentTbody'));
     $('recentStatus').textContent = `${n} record${n === 1 ? '' : 's'} · last 30 days`;
-    $('recentSyncNote').textContent = data.source === 'sheet'
+    $('recentSyncNote').textContent = (data.source === 'sheet' || data.source === 'database')
       ? 'Shared team history — includes applies made by everyone.'
       : 'Local history for this server only.';
   } catch (e) {
@@ -4085,26 +4086,34 @@ def _build_app(config_path: str) -> Flask:
         log_url=cfg.papertrail_log_url, identifier=url_prefix.strip("/").replace("/", "-"),
     )
     _install_log_capture()
+    # Shared history and saved changes: the database when configured and
+    # reachable, otherwise the Google Sheet as before.
+    audit_sheet_sink, cover_store = build_db_stores(cfg.database_url, ssl_ca=cfg.database_ssl_ca)
+    shared_store = "database" if audit_sheet_sink is not None else ""
+    if cfg.database_url and not shared_store:
+        activity("Shared database unreachable at start; using the Google Sheet", level=logging.WARNING)
+    if not shared_store:
+        audit_sheet_sink = build_sheet_sink(
+            cfg.audit_sheet_id,
+            cfg.audit_service_account_file,
+            service_account_json=cfg.audit_service_account_json,
+        )
+        cover_store = build_cover_store(
+            cfg.audit_sheet_id,
+            cfg.audit_service_account_file,
+            service_account_json=cfg.audit_service_account_json,
+        )
+        shared_store = "sheet" if audit_sheet_sink is not None else ""
     activity(
-        "App started%s: boards %s; shared Sheet %s; Papertrail %s",
+        "App started%s: boards %s; shared history %s; Papertrail %s",
         f" ({env_label})" if env_label else "",
         ", ".join(p["name"] for p in KNOWN_PIPES),
-        "configured" if cfg.audit_sheet_id else "not configured",
+        {"database": "in the database", "sheet": "in the Google Sheet"}.get(shared_store, "not configured"),
         "on" if papertrail_on else "off",
     )
     report_health_check_restart()
     client = PipefyClient(cfg.pipefy_api_url, cfg.pipefy_api_token)
     audit_store = AuditStore()
-    audit_sheet_sink = build_sheet_sink(
-        cfg.audit_sheet_id,
-        cfg.audit_service_account_file,
-        service_account_json=cfg.audit_service_account_json,
-    )
-    cover_store = build_cover_store(
-        cfg.audit_sheet_id,
-        cfg.audit_service_account_file,
-        service_account_json=cfg.audit_service_account_json,
-    )
 
     @app.before_request
     def _require_session():
@@ -4223,9 +4232,9 @@ def _build_app(config_path: str) -> Flask:
         if audit_sheet_sink is not None:
             try:
                 rows = audit_sheet_sink.recent(limit=0, days=fetch_days)
-                source = "sheet"
-            except Exception as exc:  # noqa: BLE001 - Sheet down; local still works
-                log.warning("history: Sheet read failed, falling back to local: %s", exc)
+                source = shared_store
+            except Exception as exc:  # noqa: BLE001 - shared store down; local still works
+                log.warning("history: shared %s read failed, falling back to local: %s", shared_store, exc)
         if source == "local":
             rows = audit_store.recent(limit=0, days=fetch_days)
         rows = [r for r in rows if lo <= _record_epoch(r) < hi]
