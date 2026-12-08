@@ -121,9 +121,14 @@ class Database:
 
         kwargs: Dict[str, Any] = {"pool_pre_ping": True, "future": True}
         if url.startswith("sqlite"):
-            from sqlalchemy.pool import StaticPool
+            # Tests only. An in-memory database lives in one connection, so it
+            # must be shared (single-threaded use); a file database gets a
+            # connection per thread, like MySQL.
+            kwargs["connect_args"] = {"check_same_thread": False}
+            if url in ("sqlite://", "sqlite:///:memory:"):
+                from sqlalchemy.pool import StaticPool
 
-            kwargs.update(connect_args={"check_same_thread": False}, poolclass=StaticPool)
+                kwargs["poolclass"] = StaticPool
         else:
             # Aurora closes idle connections; recycle before that and keep the
             # pool small (gunicorn runs 1 worker with 4 threads).

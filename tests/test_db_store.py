@@ -57,8 +57,9 @@ def test_audit_order_is_by_time_not_insert_order(db):
     assert [r["card_id"] for r in sink.recent(limit=0, days=None)] == ["LATER", "EARLIER"]
 
 
-def test_audit_append_from_many_threads(db):
-    sink = DbAuditSink(db)
+def test_audit_append_from_many_threads(tmp_path):
+    # A file database, so each thread gets its own connection, as on MySQL.
+    sink = DbAuditSink(Database(f"sqlite:///{tmp_path / 'threads.db'}"))
     threads = [threading.Thread(target=sink.append, args=([_rec("2026-11-01T00:00:00Z", f"C{i}")],))
                for i in range(8)]
     [t.start() for t in threads]
