@@ -29,6 +29,10 @@ class Config:
     audit_service_account_json: Optional[str] = None
     web_password: Optional[str] = None
     web_secret_key: Optional[str] = None
+    # Shared database (AWS Aurora / RDS) for history and saved changes. When
+    # set, it replaces the Google Sheet; see swap_assignee/db_store.py.
+    database_url: Optional[str] = None
+    database_ssl_ca: Optional[str] = None
 
     def mask_token(self) -> str:
         return mask_secret(self.pipefy_api_token)
@@ -101,6 +105,10 @@ def load_config(path: str | os.PathLike[str] = "config.ini") -> Config:
     web_password = os.environ.get("SWAP_WEB_PASSWORD") or _clean(web.get("password") if web else None)
     web_secret_key = os.environ.get("SWAP_WEB_SECRET_KEY") or _clean(web.get("secret_key") if web else None)
 
+    db = parser["Database"] if parser.has_section("Database") else {}
+    database_url = database_url_from(db)
+    database_ssl_ca = os.environ.get("SWAP_DB_SSL_CA") or _clean(db.get("ssl_ca") if db else None)
+
     return Config(
         pipefy_api_url=api_url,
         pipefy_api_token=token,
@@ -116,4 +124,48 @@ def load_config(path: str | os.PathLike[str] = "config.ini") -> Config:
         audit_service_account_json=audit_sa_json or None,
         web_password=web_password or None,
         web_secret_key=web_secret_key or None,
+        database_url=database_url,
+        database_ssl_ca=database_ssl_ca or None,
     )
+
+
+# SQLAlchemy driver per engine name in [Database] engine.
+_DB_DRIVERS = {"mysql": "mysql+pymysql", "postgresql": "postgresql+psycopg"}
+
+
+def database_url_from(section) -> Optional[str]:
+    """The database URL, from SWAP_DB_URL or the [Database] section.
+
+    Either one `url = mysql+pymysql://user:pass@host:3306/user_management`
+    line, or the parts (engine, host, port, name, user, password), which
+    are assembled with escaping so a password may contain any character.
+    SWAP_DB_PASSWORD overrides the password, to keep it out of the file.
+    Returns None when no database is configured.
+    """
+    url = os.environ.get("SWAP_DB_URL") or _clean(section.get("url") if section else None)
+    if url:
+        return url
+    host = os.environ.get("SWAP_DB_HOST") or _clean(section.get("host") if section else None)
+    if not host:
+        return None
+    engine = (_clean(section.get("engine") if section else None) or "mysql").lower()
+    if engine not in _DB_DRIVERS:
+        raise SystemExit(f"[Database] engine must be one of {', '.join(_DB_DRIVERS)}, not {engine!r}")
+    port = _clean(section.get("port") if section else None)
+    name = _clean(section.get("name") if section else None) or "user_management"
+    user = os.environ.get("SWAP_DB_USER") or _clean(section.get("user") if section else None)
+    # Read raw so a "%" in the password isn't treated as interpolation.
+    raw_pw = section.get("password", raw=True) if hasattr(section, "parser") else (section or {}).get("password")
+    password = os.environ.get("SWAP_DB_PASSWORD") or (raw_pw or "").strip()
+    from sqlalchemy.engine import URL  # lazy: only needed when a database is configured
+
+    query = {"charset": "utf8mb4"} if engine == "mysql" else {}
+    return URL.create(
+        _DB_DRIVERS[engine],
+        username=user or None,
+        password=password or None,
+        host=host,
+        port=int(port) if port else None,
+        database=name,
+        query=query,
+    ).render_as_string(hide_password=False)

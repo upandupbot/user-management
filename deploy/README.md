@@ -171,6 +171,68 @@ fails or the app recovers. Stopping the app on purpose
 (`sudo systemctl stop user-management`) doesn't trigger a restart: the check
 skips a service that isn't running.
 
+## 6. Shared database (Aurora) instead of the Google Sheet
+
+History and saved co-assignee additions can live in an AWS Aurora (or RDS)
+MySQL database instead of the Google Sheet. The app uses the database when
+`[Database]` is set and it can connect; if it can't at start-up, it falls
+back to the Sheet and logs a warning to Papertrail.
+
+**a. Create the schema and an app user** (once, as an admin, e.g. in MySQL
+Workbench). Use utf8mb4, not "utf8": MySQL's utf8 can't store every
+character, so some names and titles would fail to save.
+
+```sql
+CREATE DATABASE user_management CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER 'um_app'@'%' IDENTIFIED BY '<a strong password>';
+GRANT SELECT, INSERT, UPDATE, CREATE, INDEX ON user_management.* TO 'um_app'@'%';
+```
+
+The app creates its three tables (`audit_log`, `cover_batches`,
+`cover_cards`) itself. It never deletes rows, so the user doesn't need
+DELETE or DROP.
+
+**b. Let the server reach it.** The database's security group must allow
+port 3306 from this EC2 instance (or its security group).
+
+**c. Add the settings** to `config.ini` (template in `config.example.ini`):
+
+```ini
+[Database]
+host = <cluster writer endpoint>
+port = 3306
+name = user_management
+user = um_app
+password = <the password from step a>
+```
+
+To keep the password out of the file, leave `password` out and add
+`SWAP_DB_PASSWORD=...` to `.env` instead. A password containing ` ;` or
+` #` (a space then ; or #) must go in `.env`, because config.ini treats
+those as the start of a comment.
+
+**d. Copy the Sheet's data across**, before restarting the app:
+
+```bash
+cd /home/ubuntu/user-management
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python -m swap_assignee.migrate_sheet_to_db            # dry run: reads only
+.venv/bin/python -m swap_assignee.migrate_sheet_to_db --apply    # copies the rows
+```
+
+The dry run shows, per tab, how many rows are in the Sheet and how many
+would be copied, and changes nothing. `--apply` copies them and then checks
+every Sheet row has a copy (`OK` per tab). The Sheet is only read; it stays
+as an archive. Running it again copies only rows added since.
+
+**e. Switch the app over:** `sudo systemctl restart user-management`. The
+Papertrail start-up line should say `shared history in the database`, and
+History should still show the team's past changes.
+
+**f. Run the migration once more** (`--apply`) to pick up anything written
+to the Sheet between steps d and e. It's safe: it never undoes a change the
+app has since made in the database.
+
 ## Notes
 
 - **Workers:** gunicorn always runs a small manager process plus at least
