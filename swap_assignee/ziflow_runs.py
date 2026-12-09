@@ -90,6 +90,7 @@ def start_run(
     token: str,
     pipe_id: str,
     *,
+    card_ids: Optional[set] = None,
     operator_email: str,
     client_factory: Callable[[], Any],
     on_item: Callable[[Dict[str, Any], StageChange, Dict[str, str]], None] = lambda run, change, res: None,
@@ -98,8 +99,10 @@ def start_run(
     retry_of: str = "",
 ) -> Optional[str]:
     """Start moving reviewers for one board's proofs. Returns the run id, or
-    None if there is nothing (left) to do for that board. Each stage is
-    started at most once per plan, unless retried."""
+    None if there is nothing (left) to do. ``card_ids`` limits it to proofs
+    of those job cards: the cards the Apply actually changed, so unticked
+    cards keep their reviewers. Each stage is started at most once per plan,
+    unless retried."""
     with _LOCK:
         p = _PLANS.get(token)
         if p is None:
@@ -107,6 +110,7 @@ def start_run(
         plan: ZiflowPlan = p["plan"]
         todo = [c for c in plan.changes
                 if p["card_boards"].get(c.card_id, "") == str(pipe_id)
+                and (card_ids is None or str(c.card_id) in card_ids)
                 and (only_keys is not None and change_key(c) in only_keys
                      or only_keys is None and change_key(c) not in p["started"])]
         if not todo:
