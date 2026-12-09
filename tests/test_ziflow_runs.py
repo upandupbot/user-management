@@ -64,7 +64,7 @@ def _app(monkeypatch, fake, pause="0"):
     monkeypatch.setenv("SWAP_ZIFLOW_PAUSE", pause)
     client = _client(monkeypatch)  # Creative is pipe "1"; users kate -> robyn
     monkeypatch.setattr(web, "build_ziflow_client", lambda cfg: fake)
-    monkeypatch.setattr(web, "fetch_card_boards", lambda c, ids, unreadable=None: {"1001": "1", "2002": "999"})
+    monkeypatch.setattr(web, "fetch_card_boards", lambda c, ids, unreadable=None: {"1001": "1", "1003": "1", "2002": "999"})
     return client
 
 
@@ -121,13 +121,13 @@ def test_run_moves_the_boards_stages_records_history_and_does_not_repeat(monkeyp
     client = _app(monkeypatch, fake)
     token = next(e for e in _scan(client) if e["type"] == "ziflow_plan")["token"]
 
-    start = client.post("/api/ziflow/start", json={"token": token, "pipe_id": "1", "operator_email": "op@dydx.digital"}).get_json()
+    start = client.post("/api/ziflow/start", json={"token": token, "pipe_id": "1", "card_ids": ["1001"], "operator_email": "op@dydx.digital"}).get_json()
     run = _wait(client, start["run_id"])
     assert run["counts"]["done"] == 2 and run["total"] == 2
     assert sorted(fake.puts) == [("p1", "a"), ("p1", "b")]
 
     # Starting the same board again does nothing: those stages were started.
-    again = client.post("/api/ziflow/start", json={"token": token, "pipe_id": "1", "operator_email": "op@dydx.digital"}).get_json()
+    again = client.post("/api/ziflow/start", json={"token": token, "pipe_id": "1", "card_ids": ["1001"], "operator_email": "op@dydx.digital"}).get_json()
     assert again["run_id"] is None
 
     rows = [r for r in web.AuditStore().recent(limit=0) if r.get("operation") == "ziflow"]
@@ -143,7 +143,7 @@ def test_failed_stage_can_be_retried(monkeypatch):
     fake = FakeZiflow(_proofs(), fail_stages={"b"})
     client = _app(monkeypatch, fake)
     token = next(e for e in _scan(client) if e["type"] == "ziflow_plan")["token"]
-    run = _wait(client, client.post("/api/ziflow/start", json={"token": token, "pipe_id": "1", "operator_email": "op@dydx.digital"}).get_json()["run_id"])
+    run = _wait(client, client.post("/api/ziflow/start", json={"token": token, "pipe_id": "1", "card_ids": ["1001"], "operator_email": "op@dydx.digital"}).get_json()["run_id"])
     assert run["counts"]["done"] == 1 and run["counts"]["failed"] == 1
     failed = next(i for i in run["items"] if i["result"] == "failed")
     assert "503" in failed["detail"]
@@ -157,10 +157,38 @@ def test_failed_stage_can_be_retried(monkeypatch):
 
 def test_start_needs_a_signed_in_company_email_and_a_live_scan(monkeypatch):
     client = _app(monkeypatch, FakeZiflow(_proofs()))
-    assert client.post("/api/ziflow/start", json={"token": "nope", "pipe_id": "1", "operator_email": "op@dydx.digital"}).status_code == 404
+    assert client.post("/api/ziflow/start", json={"token": "nope", "pipe_id": "1", "card_ids": ["1001"], "operator_email": "op@dydx.digital"}).status_code == 404
     other = web.create_app().test_client()  # not signed in, no email
     assert other.post("/api/ziflow/start", json={"token": "x", "pipe_id": "1"}).status_code in (401, 403)
     assert client.get("/api/ziflow/runs/unknown").status_code == 404
+
+
+def test_only_the_applied_cards_move_in_ziflow(monkeypatch):
+    """Unticked cards on the same board keep their Ziflow reviewers."""
+    old_m = lambda sid: [member(f"b-{sid}", BOT), member(f"o-{sid}", OLD)]
+    fake = FakeZiflow(_proofs() + [proof("p4", [stage("e", members=old_m("e"), primary=OLD)], card="1003")])
+    client = _app(monkeypatch, fake)
+    zf = next(e for e in _scan(client) if e["type"] == "ziflow_plan")
+    assert zf["by_board"] == {"1": 3}
+    op = "op@dydx.digital"
+
+    # Apply changed only job 1001: p4 (job 1003) is left alone.
+    run = _wait(client, client.post("/api/ziflow/start", json={
+        "token": zf["token"], "pipe_id": "1", "card_ids": ["1001"], "operator_email": op}).get_json()["run_id"])
+    assert run["total"] == 2 and sorted(fake.puts) == [("p1", "a"), ("p1", "b")]
+
+    # A later Apply of job 1003 moves just that one.
+    run = _wait(client, client.post("/api/ziflow/start", json={
+        "token": zf["token"], "pipe_id": "1", "card_ids": ["1003"], "operator_email": op}).get_json()["run_id"])
+    assert run["total"] == 1 and fake.puts[-1] == ("p4", "e")
+
+    # No changed cards, or a missing list: nothing moves.
+    none = client.post("/api/ziflow/start", json={
+        "token": zf["token"], "pipe_id": "1", "card_ids": [], "operator_email": op}).get_json()
+    assert none["run_id"] is None
+    assert client.post("/api/ziflow/start", json={
+        "token": zf["token"], "pipe_id": "1", "operator_email": op}).status_code == 400
+    assert len(fake.puts) == 3
 
 
 def test_pause_between_changes(monkeypatch):
@@ -168,7 +196,7 @@ def test_pause_between_changes(monkeypatch):
     client = _app(monkeypatch, fake, pause="0.2")
     token = next(e for e in _scan(client) if e["type"] == "ziflow_plan")["token"]
     t = time.time()
-    _wait(client, client.post("/api/ziflow/start", json={"token": token, "pipe_id": "1", "operator_email": "op@dydx.digital"}).get_json()["run_id"])
+    _wait(client, client.post("/api/ziflow/start", json={"token": token, "pipe_id": "1", "card_ids": ["1001"], "operator_email": "op@dydx.digital"}).get_json()["run_id"])
     assert time.time() - t >= 0.2  # one pause between the two changes
 
 

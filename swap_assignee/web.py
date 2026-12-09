@@ -2799,7 +2799,7 @@ function renderZiflowCard() {
       `${x.primary ? ', as primary decision maker' : ''}${x.board ? ` · ${escapeHtml(x.board)}` : ''}</li>`).join('');
     html +=
       `<p>${zfPlural(s.stages_to_change, 'review stage')} on ${zfPlural(s.proofs_to_change, 'proof')} move to <b>${who}</b> ` +
-      `when you apply each board` + (s.primary_handovers ? `, ${s.primary_handovers} as primary decision maker` : '') + '.</p>' +
+      `for the jobs you apply` + (s.primary_handovers ? `, ${s.primary_handovers} as primary decision maker` : '') + '.</p>' +
       `<label class="zf-opt"><input type="checkbox" id="zfOn" checked> Also move their open Ziflow reviews</label>` +
       `<label class="zf-opt"><input type="checkbox" id="zfNotify"> Notify me in this browser when it finishes</label>` +
       `<details><summary>What moves (${s.stages_to_change})</summary><ul>${changes}</ul></details>`;
@@ -2824,11 +2824,16 @@ function renderZiflowError(message) {
   c.classList.remove('hidden');
 }
 
-async function maybeStartZiflow(g) {
+async function maybeStartZiflow(g, applied) {
   if (wizOperation !== 'replace' || !zfPlan || !$('zfOn') || !$('zfOn').checked) return;
   if (!((zfPlan.by_board || {})[g.id] > 0)) return;
+  // Only the cards this Apply changed: unticked cards keep their Ziflow reviewers.
+  const cardIds = ((applied && applied.plans) || [])
+    .filter(p => p.status === 'ok' || p.status === 'partial')
+    .map(p => String(p.card_id));
+  if (!cardIds.length) return;
   try {
-    const data = await api('/api/ziflow/start', { token: zfPlan.token, pipe_id: g.id, operator_email: operatorEmail });
+    const data = await api('/api/ziflow/start', { token: zfPlan.token, pipe_id: g.id, card_ids: cardIds, operator_email: operatorEmail });
     if (data.run_id) trackZiflowRun(data.run_id, g.id, data);
   } catch (e) {
     zfRunBox(`start-${g.id}`).innerHTML =
@@ -3304,7 +3309,7 @@ async function applyGroup(g, cover) {
     // Move Ziflow reviewers after the board's Slipstream change, unless that
     // change failed outright (then the jobs still show the old person).
     const pipefyFailed = (data.errors || []).length && !data.cards_changed;
-    if (!data.cancelled && !pipefyFailed) maybeStartZiflow(g);
+    if (!data.cancelled && !pipefyFailed) maybeStartZiflow(g, data);
   } catch (e) {
     g.applyStatus.textContent = '';
     g.alertBox.textContent = 'Apply failed: ' + (e.message || e)
@@ -5323,9 +5328,16 @@ def _build_app(config_path: str) -> Flask:
         if not ziflow_enabled:
             return jsonify({"error": "Ziflow isn't set up on this server."}), 400
         token, pipe_id = str(body.get("token") or ""), str(body.get("pipe_id") or "")
+        # Only the job cards the Apply changed: unticked cards keep their reviewers.
+        card_ids = body.get("card_ids")
+        if not isinstance(card_ids, list):
+            return jsonify({"error": "card_ids is required."}), 400
+        card_ids = {str(c) for c in card_ids if str(c).strip()}
+        if not card_ids:
+            return jsonify({"run_id": None, "message": "No cards were changed, so no Ziflow reviews move."})
         try:
             run_id = ziflow_runs.start_run(
-                token, pipe_id, operator_email=operator_email,
+                token, pipe_id, card_ids=card_ids, operator_email=operator_email,
                 client_factory=lambda: build_ziflow_client(cfg),
                 on_item=_record_ziflow_item, pause=ZIFLOW_PAUSE_SECONDS,
             )
