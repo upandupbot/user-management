@@ -33,6 +33,9 @@ class Config:
     # set, it replaces the Google Sheet; see swap_assignee/db_store.py.
     database_url: Optional[str] = None
     database_ssl_ca: Optional[str] = None
+    # Ziflow API, for moving reviewers on open proofs with a swap.
+    ziflow_token: Optional[str] = None
+    ziflow_api_url: str = "https://api.ziflow.io/v1"
 
     def mask_token(self) -> str:
         return mask_secret(self.pipefy_api_token)
@@ -109,6 +112,11 @@ def load_config(path: str | os.PathLike[str] = "config.ini") -> Config:
     database_url = database_url_from(db)
     database_ssl_ca = os.environ.get("SWAP_DB_SSL_CA") or _clean(db.get("ssl_ca") if db else None)
 
+    zf = parser["Ziflow"] if parser.has_section("Ziflow") else {}
+    ziflow_token = os.environ.get("ZIFLOW_TOKEN") or _clean(zf.get("ziflow_token") if zf else None)
+    ziflow_api_url = (os.environ.get("ZIFLOW_API_URL") or _clean(zf.get("ziflow_api_url") if zf else None)
+                      or "https://api.ziflow.io/v1")
+
     return Config(
         pipefy_api_url=api_url,
         pipefy_api_token=token,
@@ -126,6 +134,8 @@ def load_config(path: str | os.PathLike[str] = "config.ini") -> Config:
         web_secret_key=web_secret_key or None,
         database_url=database_url,
         database_ssl_ca=database_ssl_ca or None,
+        ziflow_token=ziflow_token or None,
+        ziflow_api_url=ziflow_api_url.rstrip("/"),
     )
 
 
