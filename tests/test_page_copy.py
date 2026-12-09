@@ -21,7 +21,8 @@ def test_no_em_dashes_in_page_text():
 def test_step_explainers_removed():
     page = _visible_page()
     for gone in ("Fewer boards, quicker search", "tick the ones to search", "pre-ticked",
-                 " ticked)", "toLocaleString()} cards", "Ticking everything"):
+                 " ticked)", "toLocaleString()} cards", "Ticking everything",
+                 "r.phases || []", "fields` : ''"):
         assert gone not in page, gone
     assert "Tick the roles they hold, such as Account Manager." in page
 
