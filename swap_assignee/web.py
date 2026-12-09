@@ -2421,13 +2421,9 @@ function renderRolePick(rolesByPipe) {
       any = true;
       const row = document.createElement('label');
       row.className = 'row-item';
-      const phases = (r.phases || []).join(', ');
-      const meta = [phases, r.fields > 1 ? `${r.fields} fields` : '']
-        .filter(Boolean).join(' \u00b7 ');
       row.innerHTML = `
         <input type="checkbox" data-pipe="${escapeAttr(entry.pipe_id)}" data-role="${escapeAttr(r.key)}">
         <span class="name">${escapeHtml(r.label)}</span>
-        ${meta ? `<span class="meta" style="display:inline;">${escapeHtml(meta)}</span>` : ''}
       `;
       host.appendChild(row);
     });
