@@ -439,7 +439,7 @@ INDEX_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>__ENV_TITLE__slipstream — Assignee Swap</title>
+  <title>__ENV_TITLE__slipstream · Assignee Swap</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23FFFFFF'/%3E%3Ctext x='32' y='50' font-family='Bodoni MT,Didot,Georgia,serif' font-size='52' font-weight='800' text-anchor='middle'%3E%3Ctspan fill='%23F2623A'%3Es%3C/tspan%3E%3Ctspan fill='%23F9BEC0'%3Es%3C/tspan%3E%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1738,7 +1738,7 @@ __ENV_BANNER__
       </div>
       <div class="col hidden" id="clientTextCol">
         <label for="clientText">Client name</label>
-        <input id="clientText" type="text" placeholder="e.g. Lexus — these are matched against card titles" autocomplete="off">
+        <input id="clientText" type="text" placeholder="e.g. Lexus (matched against job titles)" autocomplete="off">
       </div>
       <div class="col">
         <label for="newUser" id="newUserLabel">Add user</label>
@@ -1761,14 +1761,13 @@ __ENV_BANNER__
     <div class="panel-head">
       <span class="step">2</span>
       <h2>Pick the boards to check</h2>
-      <span class="hint">Fewer boards, quicker search</span>
     </div>
     <div class="resolved" style="margin-bottom: 18px;">
       <div class="label" id="resolvedOperationLabel">Swap</div>
       <div id="resolvedUsers" class="swap"></div>
     </div>
     <div class="col">
-      <label>Boards <span class="small" id="pipePickCount"></span></label>
+      <label>Boards</label>
       <div id="pipePickList" class="field-list"></div>
       <!--div class="small" style="margin-top: 8px; color: var(--muted);">
         Pipefy can't reliably tell us which pipes someone works in (user-group
@@ -1793,15 +1792,14 @@ __ENV_BANNER__
     </div>
     <div class="row">
       <div class="col" style="flex: 1 1 300px;">
-        <label id="roleListLabel">Roles to swap <span class="small" id="rolePickCount"></span></label>
+        <label id="roleListLabel">Roles to swap</label>
         <div id="rolePickList" class="field-list"></div>
         <div class="small" id="roleHelp" style="margin-top: 8px; color: var(--muted);">
-          Tick the role(s) this person holds — e.g. Account Manager. Ticking
-          everything searches every assignee field, which is slower.
+          Tick the roles they hold, such as Account Manager. Fewer roles, faster search.
         </div>
       </div>
       <div class="col" style="flex: 1 1 300px;">
-        <label>Skip these phases <span class="small" id="phasePickCount"></span></label>
+        <label>Skip these phases</label>
         <div id="phasePickList" class="field-list"></div>
         <div class="small" style="margin-top: 8px; color: var(--muted);">
           Cards in a ticked phase are left alone. Review tasks are always skipped.
@@ -1971,7 +1969,7 @@ __ENV_BANNER__
           <input id="coverEnd" type="date" style="max-width: 220px;">
         </div>
         <div class="small" style="margin-top: 18px; color: var(--muted); line-height: 1.6;">
-          Nothing happens automatically — you'll find this under “Previous co-assignee additions” on the
+          Nothing happens automatically. You'll find this under “Previous co-assignee additions” on the
           home page, where you (or anyone on the team) can undo it whenever it's time.
         </div>
       </div>
@@ -2066,7 +2064,7 @@ async function api(path, body) {
     body: JSON.stringify(body || {}),
   });
   const data = await r.json().catch(() => ({}));
-  if (r.status === 401) { showGate(); throw new Error('Session expired — sign in again.'); }
+  if (r.status === 401) { showGate(); throw new Error('Session expired. Sign in again.'); }
   if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
   return data;
 }
@@ -2133,12 +2131,12 @@ function setWizardOperation(operation) {
   $('newUser').placeholder = assigning ? 'person.to.add@upandupgroup.com'
     : (adding ? 'new.assignee@upandupgroup.com' : 'replacement@upandupgroup.com');
   $('resolvedOperationLabel').textContent = assigning ? 'Add to client cards' : (adding ? 'Add alongside' : 'Swap');
-  $('roleListLabel').childNodes[0].nodeValue = (adding || assigning) ? 'Roles to add ' : 'Roles to swap ';
+  $('roleListLabel').textContent = (adding || assigning) ? 'Roles to add' : 'Roles to swap';
   $('roleHelp').textContent = assigning
-    ? 'Tick the role(s) the person should be added to on every matching card.'
+    ? 'Tick the roles to add them to on every matching card.'
     : (adding
-      ? 'Tick the role(s) where the new person should be added. Existing assignees remain in place.'
-      : "Tick the role(s) this person holds — e.g. Account Manager. Ticking everything searches every assignee field, which is slower.");
+      ? 'Tick the roles to add them to. Existing assignees stay.'
+      : 'Tick the roles they hold, such as Account Manager. Fewer roles, faster search.');
   $('oldUser').value = '';
   $('newUser').value = '';
   $('clientText').value = '';
@@ -2280,8 +2278,6 @@ function renderPipePick(data) {
     `;
     host.appendChild(row);
   });
-  $('pipePickCount').textContent = pipes.length
-    ? `(${pipes.length} pipe${pipes.length === 1 ? '' : 's'} — tick the ones to search)` : '';
   $('pipesBtn').disabled = pipes.length === 0;
 }
 
@@ -2309,8 +2305,16 @@ $('pipesBtn').addEventListener('click', async () => {
     renderPhasePick(data.phases_by_pipe || []);
     renderRolePick(data.roles_by_pipe || []);
     $('phasesPanel').classList.remove('hidden');
-    $('phasesPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const restore = _pendingRestore;
+    _pendingRestore = null;
+    if (restore) {
+      applySelection(restore);
+      runWizardScan();
+    } else {
+      $('phasesPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   } catch (e) {
+    _pendingRestore = null;
     setBusy('pipesSpin', 'pipesStatus', false, '');
     const al = alertEl('error', escapeHtml(e.message));
     appendRetryBtn(al, 'Retry', () => $('pipesBtn').click());
@@ -2319,6 +2323,46 @@ $('pipesBtn').addEventListener('click', async () => {
     cancelHint();
   }
 });
+
+// When "Add these boards" reloads step 3, keep what was ticked, tick the
+// same roles on the newly added boards, then search again.
+let _pendingRestore = null;
+
+function snapshotSelection() {
+  const roles = new Set(), roleKeys = new Set(), phases = new Map();
+  document.querySelectorAll('#rolePickList input[type=checkbox]:checked').forEach(cb => {
+    roles.add(`${cb.dataset.pipe}|${cb.dataset.role}`);
+    roleKeys.add(cb.dataset.role);
+  });
+  document.querySelectorAll('#phasePickList input[type=checkbox]').forEach(cb => {
+    phases.set(`${cb.dataset.pipe}|${cb.dataset.phase}`, cb.checked);
+  });
+  return { roles, roleKeys, phases };
+}
+
+// Role keys are the lower-cased role names (see _norm_role_label).
+function roleKey(label) {
+  return String(label || '').trim().toLowerCase().replace(/\s+/g, ' ').replace(/\(s\)$/, '').trim();
+}
+
+function applySelection(r) {
+  const all = Array.from(document.querySelectorAll('#rolePickList input[type=checkbox]'));
+  all.forEach(cb => {
+    const pid = cb.dataset.pipe;
+    cb.checked = r.prev.roles.has(`${pid}|${cb.dataset.role}`)
+      || (r.newPipes.has(pid) && r.roleKeys.has(cb.dataset.role));
+  });
+  // An added board with none of those roles would otherwise not be
+  // searched at all: tick all of its roles instead.
+  r.newPipes.forEach(pid => {
+    const mine = all.filter(cb => cb.dataset.pipe === pid);
+    if (mine.length && !mine.some(cb => cb.checked)) mine.forEach(cb => { cb.checked = true; });
+  });
+  document.querySelectorAll('#phasePickList input[type=checkbox]').forEach(cb => {
+    const k = `${cb.dataset.pipe}|${cb.dataset.phase}`;
+    if (r.prev.phases.has(k)) cb.checked = r.prev.phases.get(k);
+  });
+}
 
 // Phases grouped by pipe: exclusions apply per pipe, so skipping
 // "Completed" under Creative doesn't touch other pipes' phases.
@@ -2341,7 +2385,6 @@ function renderPhasePick(phasesByPipe) {
         <input type="checkbox" data-pipe="${escapeAttr(entry.pipe_id)}" data-phase="${escapeAttr(ph.name)}" ${ph.suggested ? 'checked' : ''}>
         <span class="name">${escapeHtml(ph.name)}</span>
         ${ph.suggested ? '<span class="pill">auto</span>' : ''}
-        <span class="meta" style="display:inline;">~${Number(ph.cards_count || 0).toLocaleString()} cards</span>
       `;
       host.appendChild(row);
     });
@@ -2349,7 +2392,6 @@ function renderPhasePick(phasesByPipe) {
   if (!total) {
     host.innerHTML = '<div class="small" style="padding:10px 14px;">No phases found on the selected pipes.</div>';
   }
-  $('phasePickCount').textContent = total ? `(${total} phases, ${sug} pre-ticked)` : '';
 }
 
 // {pipe_id: [phase names]} — ticked = excluded, per pipe.
@@ -2393,16 +2435,6 @@ function renderRolePick(rolesByPipe) {
   if (!any) {
     host.innerHTML = '<div class="small" style="padding:10px 14px;">No assignee fields found on the selected pipes.</div>';
   }
-  updateRoleCount();
-  host.addEventListener('change', updateRoleCount);
-}
-
-function updateRoleCount() {
-  const all = document.querySelectorAll('#rolePickList input[type=checkbox]');
-  const on = document.querySelectorAll('#rolePickList input[type=checkbox]:checked');
-  $('rolePickCount').textContent = all.length
-    ? (on.length === all.length ? `(all ${all.length} ticked)` : `(${on.length} of ${all.length} ticked)`)
-    : '';
 }
 
 // {pipe_id: [role keys]} — only ticked roles, per pipe.
@@ -2453,7 +2485,7 @@ async function runWizardScan() {
   clearAlerts('phasesAlerts');
   const pipeIds = getSelectedPipeIds();
   if (!pipeIds.length) {
-    $('phasesAlerts').appendChild(alertEl('error', 'No pipes selected — go back to step 02.'));
+    $('phasesAlerts').appendChild(alertEl('error', 'No boards selected. Go back to step 2.'));
     return;
   }
   const roleBoxes = document.querySelectorAll('#rolePickList input[type=checkbox]');
@@ -2473,7 +2505,7 @@ async function runWizardScan() {
     ? 'Scanning for cards that mention the client…'
     : (wizOperation === 'add'
       ? 'Scanning for jobs where a co-assignee can be added…'
-      : 'Scanning — jobs stream in below as they are found…');
+      : 'Searching. Jobs appear below as they are found…');
   $('resultsPanel').classList.remove('hidden');
   $('resultsTitle').textContent = wizOperation === 'assign' ? 'Matching cards'
     : (wizOperation === 'add' ? 'Jobs ready for co-assignment' : 'Check their jobs');
@@ -2554,19 +2586,19 @@ async function runWizardScan() {
     if (buf) { try { handleScanEvent(JSON.parse(buf)); } catch (_) {} }
     if (_scanError) throw new Error(_scanError);
     setBusy('scanSpin', 'scanStatus', false,
-      `Scan complete in ${_fmtElapsed(Date.now() - _scanProg.startedAt)} — review below.`);
+      `Scan complete in ${_fmtElapsed(Date.now() - _scanProg.startedAt)}. Review below.`);
   } catch (e) {
     setBusy('scanSpin', 'scanStatus', false, '');
     const s = $('scanSummary');
     if (_scanCancelled) {
       s.className = 'alert warn';
-      s.textContent = 'Scan cancelled — any results above are partial. ';
+      s.textContent = 'Search cancelled. Results above are partial. ';
       appendRetryBtn(s, 'Rescan', runWizardScan);
     } else {
       s.className = 'alert error';
       s.textContent = ((e && e.name === 'AbortError')
         ? `Scan stopped: no response from the server for ${_fmtElapsed(SCAN_STALL_LIMIT_MS)}. `
-          + 'The results below may be incomplete — try again, or scan fewer pipes at once. '
+          + 'The results below may be incomplete. Try again, or search fewer boards at once. '
         : 'Scan failed: ' + (e.message || e) + ' ');
       appendRetryBtn(s, 'Retry scan', runWizardScan);
     }
@@ -2703,19 +2735,23 @@ function renderChildBoardsWarning(evt) {
     `<div style="margin-top:4px;">This person is being replaced as ${escapeHtml(roles)}, and those roles carry over to child cards. ` +
     `Add these boards so they're replaced there too:</div>` +
     `<ul style="margin:6px 0 8px 18px;padding:0;">${list}</ul>` +
-    `<button type="button" class="ghost sm" id="childBoardsAdd">Add these boards</button>` +
+    `<button type="button" class="ghost sm" id="childBoardsAdd">Add these boards and search again</button>` +
     `<span class="small" id="childBoardsStatus" style="margin-left:10px;"></span>`;
   box.classList.remove('hidden');
   $('childBoardsAdd').addEventListener('click', () => {
-    const added = [];
+    const prev = snapshotSelection();
+    const newPipes = new Set();
     boards.forEach(b => {
       const cb = document.querySelector(`#pipePickList input[data-pipe="${CSS.escape(String(b.id))}"]`);
-      if (cb && !cb.checked) { cb.checked = true; added.push(b.name); }
+      if (cb && !cb.checked) { cb.checked = true; newPipes.add(String(b.id)); }
     });
-    $('childBoardsStatus').textContent = added.length
-      ? `Added ${added.join(', ')} in step 2. Press Continue there, tick the roles, then find their jobs again.`
-      : 'Those boards are already ticked in step 2. Press Continue there to scan again.';
-    $('pipesPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    // On the added boards, tick the roles ticked elsewhere plus the roles
+    // the warning is about (Account Manager / Traffic Manager).
+    const roleKeys = new Set([...prev.roleKeys, ...(evt.roles || []).map(roleKey)]);
+    _pendingRestore = { prev, newPipes, roleKeys };
+    $('childBoardsAdd').disabled = true;
+    $('childBoardsStatus').textContent = 'Adding the boards and searching again\u2026';
+    $('pipesBtn').click();
   });
 }
 
@@ -2923,8 +2959,8 @@ function finalizePipeGroup(g, evt) {
   if (evt.no_fields) {
     g.count.textContent = evt.no_matching_roles ? 'no roles ticked' : 'no assignee fields';
     g.empty.textContent = evt.no_matching_roles
-      ? 'No roles ticked for this pipe — nothing searched.'
-      : `This pipe has no assignee fields — nothing to ${wizOperation === 'replace' ? 'swap' : 'add'}.`;
+      ? 'No roles ticked for this board, so nothing was searched.'
+      : `This board has no assignee fields, so there is nothing to ${wizOperation === 'replace' ? 'swap' : 'add'}.`;
     g.empty.classList.remove('hidden');
     return;
   }
@@ -3068,7 +3104,7 @@ async function applyGroup(g, cover) {
   } catch (e) {
     g.applyStatus.textContent = '';
     g.alertBox.textContent = 'Apply failed: ' + (e.message || e)
-      + ' Your selection is unchanged — Retry sends the same request (already-applied cards are skipped). ';
+      + ' Your selection is unchanged. Retry sends the same request (already-applied cards are skipped). ';
     appendRetryBtn(g.alertBox, 'Retry apply', () => applyGroup(g, g.lastCover));
     g.alertBox.classList.remove('hidden');
     g.applyBtn.disabled = false;
@@ -3099,10 +3135,10 @@ function renderGroupApply(g, data) {
   const verb = data.operation === 'add' ? 'updated with the co-assignee' : 'changed';
   g.applyStatus.innerHTML =
     `${data.cards_changed} card(s) ${verb}.` +
-    (data.cover_saved ? ' Saved — undo any time from “Previous co-assignee additions” on the home page.' : '') +
+    (data.cover_saved ? ' Saved. Undo any time from “Previous co-assignee additions” on the home page.' : '') +
     (data.cancelled
-      ? ` Cancelled — ${remaining} card${remaining === 1 ? '' : 's'} left planned; Apply again to continue.`
-      : (remaining ? ` ${remaining} left unticked — tick and Apply again.` : '')) +
+      ? ` Cancelled. ${remaining} card${remaining === 1 ? '' : 's'} left planned; Apply again to continue.`
+      : (remaining ? ` ${remaining} left unticked. Tick them and Apply again.` : '')) +
     ' <button type="button" class="ghost pg-recent" style="padding:2px 8px;font-size:12px;">Recent applies</button>';
   g.applyStatus.querySelector('.pg-recent').addEventListener('click', openRecentModal);
   g.count.textContent = data.operation === 'add'
@@ -3165,9 +3201,9 @@ function detailHtml(p) {
     const after = (a.new_names && a.new_names.length ? a.new_names : (a.new_ids || []));
     return `<div class="chg">
       <span class="chg-scope">${escapeHtml(scopeLabel(a))}:</span>
-      <span class="chg-before">${escapeHtml(before.join(', ') || '—')}</span>
+      <span class="chg-before">${escapeHtml(before.join(', ') || 'none')}</span>
       <span class="chg-arrow">→</span>
-      <span class="chg-after">${escapeHtml(after.join(', ') || '—')}</span>
+      <span class="chg-after">${escapeHtml(after.join(', ') || 'none')}</span>
     </div>`;
   }).join('');
   return rows || '<div class="small muted">No detail.</div>';
@@ -3286,7 +3322,7 @@ async function tryAuth(email, password) {
     const data = await r.json().catch(() => ({}));
     return { ok: r.ok && data.ok, data };
   } catch (e) {
-    return { ok: false, data: { error: 'Network error — is the server running?' } };
+    return { ok: false, data: { error: 'Network error. Check your connection and try again.' } };
   }
 }
 
@@ -3639,7 +3675,7 @@ function renderHistoryInto(rows, tbody, emptyText) {
     const tr = document.createElement('tr');
     const baseScope = rec.scope === 'card' ? 'Card-level' : (rec.field_label || rec.scope || '');
     const scope = rec.operation === 'add' ? `${baseScope} (add)` : baseScope;
-    const change = `${escapeHtml(rec.before || '—')} <span style="color:var(--muted);">→</span> ${escapeHtml(rec.after || '—')}`;
+    const change = `${escapeHtml(rec.before || 'none')} <span style="color:var(--muted);">→</span> ${escapeHtml(rec.after || 'none')}`;
     const cardCell = rec.card_url
       ? `<a href="${escapeHtml(rec.card_url)}" target="_blank" rel="noopener">${escapeHtml(rec.title || rec.card_id || 'card')}</a>`
       : escapeHtml(rec.title || rec.card_id || '');
@@ -3669,7 +3705,7 @@ async function openRecentModal() {
     const n = renderHistoryInto(rows, $('recentTbody'));
     $('recentStatus').textContent = `${n} record${n === 1 ? '' : 's'} · last 30 days`;
     $('recentSyncNote').textContent = (data.source === 'sheet' || data.source === 'database')
-      ? 'Shared team history — includes applies made by everyone.'
+      ? 'Shared team history, including changes made by everyone.'
       : 'Local history for this server only.';
   } catch (e) {
     $('recentStatus').textContent = 'load error';
@@ -5608,7 +5644,7 @@ def _build_app(config_path: str) -> Flask:
                 log.exception("cover store update failed after removal")
                 errors.append(
                     "Pipefy was updated, but the cover records could not be marked "
-                    "removed in the Sheet — re-running is safe (already-removed "
+                    "removed. Running it again is safe (already-removed "
                     "cards are skipped)."
                 )
 
