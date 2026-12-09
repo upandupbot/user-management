@@ -25,6 +25,7 @@ MODE_LABELS = {
     "coassign": "Co-assignee added",
     "client": "Added to client cards",
     "undo": "Saved change undone",
+    "ziflow": "Ziflow reviews moved",
 }
 
 _CLIENT_MATCH_RE = re.compile(r'^\s*client match\s*[“"](.*?)[”"]\s*$', re.IGNORECASE)
@@ -60,8 +61,10 @@ def client_match_text(record: Dict[str, Any]) -> str:
 
 
 def change_mode(record: Dict[str, Any]) -> str:
-    """replace | coassign | client | undo, from what the audit row stores."""
+    """replace | coassign | client | undo | ziflow, from what the audit row stores."""
     op = str(record.get("operation") or "replace").strip().casefold()
+    if op == "ziflow":
+        return "ziflow"
     if op == "remove":
         return "undo"
     if op in ("add", "assign"):
@@ -91,6 +94,8 @@ def change_sentence(group: Dict[str, Any]) -> str:
         return f"{old} was replaced with {new} on {_jobs(n)}{where}."
     if mode == "coassign":
         return f"{new} was added alongside {old} on {_jobs(n)}{where}."
+    if mode == "ziflow":
+        return f"{new} took over {old}'s Ziflow reviews on {_jobs(n)}{where}."
     if mode == "client":
         client = group.get("client_match") or "client"
         return f"{new} was added to {n} {client} job{'' if n == 1 else 's'}{where}."
