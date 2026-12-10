@@ -1638,19 +1638,31 @@ INDEX_HTML = r"""<!doctype html>
       footer { padding: 0 16px; }
       footer .wrap { padding: 16px 0; }
     }
-    /* Ziflow card in the scan results */
+    /* Ziflow: per job in the results, and in the Apply dialog */
     .zf-card { border: 1px solid var(--rule); border-radius: 14px; padding: 14px 18px; margin-bottom: 16px; background: var(--surface); }
     .zf-card h3 { margin: 0 0 6px; font-size: 16px; }
-    .zf-card p { margin: 0 0 8px; }
-    .zf-card label.zf-opt { display: flex; gap: 8px; align-items: center; margin: 6px 0; font-size: 14px; cursor: pointer; }
-    .zf-card label.zf-opt input { accent-color: var(--orange); width: 16px; height: 16px; }
-    .zf-card details { margin-top: 8px; font-size: 13px; }
-    .zf-card details summary { cursor: pointer; font-weight: 600; }
-    .zf-card ul { margin: 6px 0 0 18px; padding: 0; }
-    .zf-card .zf-run { border-top: 1px solid var(--rule); margin-top: 12px; padding-top: 10px; font-size: 14px; }
-    .zf-card .zf-err { color: var(--danger); }
-    .zf-bar { height: 8px; background: var(--surface-2); border-radius: 999px; overflow: hidden; margin: 6px 0; }
-    .zf-bar i { display: block; height: 100%; background: var(--orange); width: 0; transition: width .3s; }
+    .zf-card p { margin: 0; }
+    .zf-cell { font-size: 13px; }
+    .zf-n { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; white-space: nowrap; }
+    .zf-n i { width: 7px; height: 7px; border-radius: 50%; background: var(--orange); display: inline-block; }
+    .zf-none { color: var(--muted); white-space: nowrap; }
+    .zf-err { color: var(--danger); }
+    .zf-cell .zf-retry { margin-top: 6px; }
+    .zf-stages { margin-top: 12px; }
+    .zf-stages .lbl { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+    .zf-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .zf-chip { font-size: 12px; border: 1px solid var(--rule); border-radius: 999px; padding: 4px 10px; background: var(--surface); }
+    .zf-chip.now { border-color: var(--ink); font-weight: 600; }
+    .zf-chip.now::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--orange); margin-right: 6px; vertical-align: 1px; }
+    .zf-sum { display: flex; gap: 10px; margin: 16px 0 4px; }
+    .zf-sum div { flex: 1; min-width: 0; background: var(--surface-2); border-radius: 12px; padding: 10px 12px; }
+    .zf-sum small { display: block; color: var(--muted); font-size: 11px; }
+    .zf-sum b { font-size: 16px; overflow-wrap: anywhere; }
+    .zf-opt { display: flex; gap: 12px; align-items: flex-start; border: 1px solid var(--border); border-radius: 16px; padding: 16px 18px; margin: 18px 0 6px; cursor: pointer; }
+    .zf-opt input { width: auto; margin-top: 3px; accent-color: var(--orange); }
+    .zf-opt .t { font-weight: 600; }
+    .zf-opt .s { color: var(--muted); font-size: 13px; margin-top: 2px; }
+    .pg-zf-status { display: block; margin-top: 6px; }
   </style>
 </head>
 <body>
@@ -1924,6 +1936,9 @@ __ENV_BANNER__
     </summary>
     <div class="dev-body">
 
+      <h4>Ziflow: left alone</h4>
+      <div id="zfDevSkipped" class="small" style="margin-bottom: 18px;">Run a Replace search to see which Ziflow reviews were left alone and why.</div>
+
       <h4>Advanced settings</h4>
       <div class="row">
         <div class="col">
@@ -1972,7 +1987,13 @@ __ENV_BANNER__
 <div id="confirmModal" class="modal-backdrop hidden">
   <div class="modal">
     <h3>Apply changes?</h3>
+    <div id="confirmSum" class="zf-sum hidden"></div>
     <p id="confirmText"></p>
+    <div id="zfConfirm" class="hidden">
+      <label class="zf-opt"><input type="checkbox" id="zfConfirmCb" checked>
+        <div><div class="t">Also move their Ziflow reviews</div><div class="s" id="zfConfirmText"></div></div>
+      </label>
+    </div>
     <div id="coverForm" class="hidden" style="margin: 22px 0 10px; padding: 22px 24px; border: 1px solid var(--border); border-radius: 16px;">
       <label style="display: flex; align-items: center; gap: 12px; cursor: pointer; margin: 0;">
         <input type="checkbox" id="coverSaveCb" style="width: auto;">
@@ -2714,15 +2735,20 @@ function handleScanEvent(evt) {
     case 'child_boards_warning':
       renderChildBoardsWarning(evt);
       break;
+    case 'ziflow_enabled':
+      zfState = 'checking';
+      break;
     case 'ziflow_checking':
       _scanStage('Checking their Ziflow reviews');
       break;
     case 'ziflow_plan':
-      zfPlan = evt;
-      renderZiflowCard();
+      zfPlanReady(evt);
       break;
     case 'ziflow_error':
+      zfState = 'error';
+      paintAllZf();
       renderZiflowError(evt.message);
+      zfRunPending();
       break;
     case 'all_done': {
       const s = $('scanSummary');
@@ -2749,10 +2775,16 @@ function handleScanEvent(evt) {
 
 // ---------- Ziflow reviews (replace mode) ----------
 // The scan plans which open Ziflow review stages move to the new person.
-// When a board's Apply goes through, that board's stages move in the
-// background; progress shows here and the page says when it's done.
+// Each job row shows its own Ziflow stages; the Apply dialog asks whether to
+// move them; after Apply, the jobs it changed move in the background and
+// each row shows how it went, with Retry for stages that didn't move.
 let zfPlan = null;
-const zfRuns = new Map();   // run id -> {pipeId, timer}
+let zfState = 'off';              // off | checking | ready | error
+let zfByCard = new Map();         // job card id -> planned stage changes
+const zfCardRuns = new Map();     // job card id -> {results: Map(key -> item), activeRun, lastRun}
+const zfRuns = new Map();         // run id -> {g, timer}
+let _zfPending = [];              // applies made while Ziflow was still being checked
+let _zfBaseTitle = '';
 
 function zfName(label) {
   const s = String(label || '').trim();
@@ -2762,59 +2794,109 @@ function zfName(label) {
 
 function zfPlural(n, one, many) { return `${n} ${n === 1 ? one : (many || one + 's')}`; }
 
+function zfColumnOn() { return wizOperation === 'replace' && zfState !== 'off'; }
+
 function resetZiflow() {
   zfPlan = null;
+  zfState = 'off';
+  zfByCard = new Map();
+  _zfPending = [];
   zfRuns.forEach(r => clearTimeout(r.timer));
   zfRuns.clear();
+  zfCardRuns.clear();
   const c = $('ziflowCard');
   c.innerHTML = '';
   c.classList.add('hidden');
+  $('zfDevSkipped').textContent = 'Run a Replace search to see which Ziflow reviews were left alone and why.';
+}
+
+function zfPlanReady(evt) {
+  zfPlan = evt;
+  zfState = 'ready';
+  zfByCard = new Map();
+  (evt.changes || []).forEach(c => {
+    const id = String(c.card_id || '');
+    if (!id) return;
+    if (!zfByCard.has(id)) zfByCard.set(id, []);
+    zfByCard.get(id).push(c);
+  });
+  paintAllZf();
+  renderZfDevSkipped();
+  zfRunPending();
+}
+
+function zfCard(id) {
+  id = String(id);
+  if (!zfCardRuns.has(id)) zfCardRuns.set(id, { results: new Map(), activeRun: null, lastRun: null });
+  return zfCardRuns.get(id);
+}
+
+function zfCellHtml(cardId) {
+  const id = String(cardId);
+  const total = (zfByCard.get(id) || []).length;
+  const st = zfCardRuns.get(id);
+  if (st && (st.activeRun || st.results.size)) {
+    const vals = Array.from(st.results.values());
+    const moved = vals.filter(r => r.result === 'done' || r.result === 'already done').length;
+    const failed = vals.filter(r => r.result === 'failed');
+    const skipped = vals.filter(r => r.result === 'skipped');
+    if (st.activeRun) return `<span class="zf-n"><i></i>Moving, ${moved} of ${total}</span>`;
+    let h = `<span class="zf-n">${moved === total ? `${moved} moved` : `${moved} of ${total} moved`}</span>`;
+    if (failed.length) {
+      h += `<div class="zf-err small">${escapeHtml(failed.map(f => f.stage).join(', '))} didn't move</div>` +
+        `<button type="button" class="ghost sm zf-retry" data-run-id="${escapeAttr(st.lastRun || '')}">Retry</button>`;
+    }
+    if (skipped.length) {
+      h += `<div class="small" style="color: var(--muted);">${escapeHtml(skipped.map(f => f.stage).join(', '))} changed since the search, so left as is</div>`;
+    }
+    return h;
+  }
+  if (zfState === 'checking') return '<span class="zf-none">Checking…</span>';
+  if (zfState === 'error') return '<span class="zf-none">Couldn’t check</span>';
+  return total ? `<span class="zf-n"><i></i>${zfPlural(total, 'stage')}</span>` : '<span class="zf-none">None</span>';
+}
+
+function zfStagesHtml(cardId) {
+  const list = zfByCard.get(String(cardId)) || [];
+  if (!list.length) return '';
+  const who = escapeHtml(zfName(zfPlan && zfPlan.new));
+  const chips = list.map(x => x.status === 'in_progress'
+    ? `<span class="zf-chip now" title="Reviewing now">${escapeHtml(x.stage)}</span>`
+    : `<span class="zf-chip">${escapeHtml(x.stage)}</span>`).join('');
+  const prim = list.filter(x => x.primary).length;
+  const primText = !prim ? '' : `${who} becomes primary decision maker on ` +
+    (prim === list.length ? (prim === 1 ? 'it' : `all ${prim}`) : `${prim} of them`) + '.';
+  return `<div class="zf-stages"><div class="lbl">Ziflow review stages that move to ${who}</div>` +
+    `<div class="zf-chips">${chips}</div>` +
+    (primText ? `<div class="small" style="margin-top: 6px; color: var(--muted);">${primText}</div>` : '') + '</div>';
+}
+
+function paintAllZf() {
+  document.querySelectorAll('#pipeGroups td.zf-cell').forEach(td => {
+    const id = td.dataset.cardId;
+    td.innerHTML = zfCellHtml(id);
+    const tr = td.closest('tr');
+    const det = tr && tr.nextElementSibling;
+    const slot = det && det.querySelector('.zf-stages-slot');
+    if (slot) slot.innerHTML = zfStagesHtml(id);
+  });
 }
 
 function zfSkippedHtml(skipped) {
-  if (!skipped || !skipped.length) return '';
+  if (!skipped || !skipped.length) return 'Nothing was left alone.';
   const byReason = new Map();
   skipped.forEach(x => {
     if (!byReason.has(x.reason)) byReason.set(x.reason, []);
     byReason.get(x.reason).push(x);
   });
-  const groups = Array.from(byReason.entries()).map(([reason, items]) =>
+  return '<ul style="margin: 0; padding-left: 18px;">' + Array.from(byReason.entries()).map(([reason, items]) =>
     `<li><b>${escapeHtml(reason)}</b> (${items.length})<ul>` +
-    items.slice(0, 20).map(x => `<li>${escapeHtml(x.proof)}${x.stage ? `, ${escapeHtml(x.stage)}` : ''}</li>`).join('') +
-    (items.length > 20 ? `<li>and ${items.length - 20} more</li>` : '') + '</ul></li>').join('');
-  return `<details><summary>Left alone (${skipped.length})</summary><ul>${groups}</ul></details>`;
+    items.slice(0, 30).map(x => `<li>${escapeHtml(x.proof)}${x.stage ? `, ${escapeHtml(x.stage)}` : ''}</li>`).join('') +
+    (items.length > 30 ? `<li>and ${items.length - 30} more</li>` : '') + '</ul></li>').join('') + '</ul>';
 }
 
-function renderZiflowCard() {
-  const c = $('ziflowCard');
-  const s = zfPlan.summary || {};
-  const who = escapeHtml(zfName(zfPlan.new));
-  let html = '<h3>Ziflow reviews</h3>';
-  if (!s.stages_to_change) {
-    html += `<p>No open Ziflow reviews to move.</p>`;
-  } else {
-    const changes = (zfPlan.changes || []).map(x =>
-      `<li>${escapeHtml(x.proof)}, ${escapeHtml(x.stage)}` +
-      `${x.status === 'not_started' ? ' (not started yet)' : ''}` +
-      `${x.primary ? ', as primary decision maker' : ''}${x.board ? ` · ${escapeHtml(x.board)}` : ''}</li>`).join('');
-    html +=
-      `<p>${zfPlural(s.stages_to_change, 'review stage')} on ${zfPlural(s.proofs_to_change, 'proof')} move to <b>${who}</b> ` +
-      `for the jobs you apply` + (s.primary_handovers ? `, ${s.primary_handovers} as primary decision maker` : '') + '.</p>' +
-      `<label class="zf-opt"><input type="checkbox" id="zfOn" checked> Also move their open Ziflow reviews</label>` +
-      `<label class="zf-opt"><input type="checkbox" id="zfNotify"> Notify me in this browser when it finishes</label>` +
-      `<details><summary>What moves (${s.stages_to_change})</summary><ul>${changes}</ul></details>`;
-  }
-  html += zfSkippedHtml(zfPlan.skipped) + '<div id="zfRuns"></div>';
-  c.innerHTML = html;
-  c.classList.remove('hidden');
-  const notify = $('zfNotify');
-  if (notify) notify.addEventListener('change', async () => {
-    if (!notify.checked) return;
-    if (!('Notification' in window)) { notify.checked = false; return; }
-    let perm = Notification.permission;
-    if (perm === 'default') { try { perm = await Notification.requestPermission(); } catch (e) { perm = 'denied'; } }
-    if (perm !== 'granted') notify.checked = false;
-  });
+function renderZfDevSkipped() {
+  $('zfDevSkipped').innerHTML = zfSkippedHtml(zfPlan && zfPlan.skipped);
 }
 
 function renderZiflowError(message) {
@@ -2824,107 +2906,152 @@ function renderZiflowError(message) {
   c.classList.remove('hidden');
 }
 
+// What the Apply dialog says about Ziflow for the ticked jobs (null: say nothing).
+function zfConfirmInfo(ids) {
+  if (wizOperation !== 'replace' || zfState === 'off') return null;
+  if (zfState === 'error') {
+    return { enabled: false, text: "Ziflow couldn't be checked, so their reviews won't move. Move them by hand in Ziflow." };
+  }
+  if (zfState === 'checking') {
+    return { enabled: true, text: 'Still checking Ziflow. Their reviews on these jobs move as soon as that finishes.' };
+  }
+  const picked = ids.map(String).filter(id => (zfByCard.get(id) || []).length);
+  if (!picked.length) return null;
+  const stages = picked.reduce((n, id) => n + zfByCard.get(id).length, 0);
+  const prim = picked.reduce((n, id) => n + zfByCard.get(id).filter(x => x.primary).length, 0);
+  const who = zfName(zfPlan && zfPlan.new);
+  return {
+    enabled: true,
+    text: `${zfPlural(stages, 'review stage')} on ${zfPlural(picked.length, 'job')}.` +
+      (prim ? ` ${who} becomes primary decision maker on ${prim === stages ? (stages === 1 ? 'it' : `all ${stages}`) : prim}.` : ''),
+  };
+}
+
 async function maybeStartZiflow(g, applied) {
-  if (wizOperation !== 'replace' || !zfPlan || !$('zfOn') || !$('zfOn').checked) return;
-  if (!((zfPlan.by_board || {})[g.id] > 0)) return;
-  // Only the cards this Apply changed: unticked cards keep their Ziflow reviewers.
+  if (wizOperation !== 'replace' || !g.zfMove) return;
+  // Only the jobs this Apply changed: unticked jobs keep their Ziflow reviewers.
   const cardIds = ((applied && applied.plans) || [])
     .filter(p => p.status === 'ok' || p.status === 'partial')
     .map(p => String(p.card_id));
   if (!cardIds.length) return;
+  if (zfState === 'checking') { _zfPending.push({ g, cardIds }); return; }
+  if (zfState !== 'ready') return;
+  const ids = cardIds.filter(id => (zfByCard.get(id) || []).length);
+  if (!ids.length) return;
+  ids.forEach(id => { zfCard(id).activeRun = 'starting'; });
+  paintAllZf();
   try {
-    const data = await api('/api/ziflow/start', { token: zfPlan.token, pipe_id: g.id, card_ids: cardIds, operator_email: operatorEmail });
-    if (data.run_id) trackZiflowRun(data.run_id, g.id, data);
+    const data = await api('/api/ziflow/start', { token: zfPlan.token, pipe_id: g.id, card_ids: ids, operator_email: operatorEmail });
+    if (data.run_id) {
+      trackZiflowRun(data.run_id, g, ids);
+    } else {
+      ids.forEach(id => { zfCard(id).activeRun = null; });
+      paintAllZf();
+    }
   } catch (e) {
-    zfRunBox(`start-${g.id}`).innerHTML =
-      `<span class="zf-err">${escapeHtml(g.name)}: couldn't start moving Ziflow reviews. ${escapeHtml(e.message || e)}</span>`;
+    ids.forEach(id => { zfCard(id).activeRun = null; });
+    paintAllZf();
+    zfBoardLine(g, `Ziflow didn't start: ${e.message || e}`, true);
   }
 }
 
-function zfRunBox(key) {
-  let box = document.getElementById(`zfrun-${key}`);
-  if (!box) {
-    box = document.createElement('div');
-    box.className = 'zf-run';
-    box.id = `zfrun-${key}`;
-    $('zfRuns').appendChild(box);
-  }
-  return box;
+function zfRunPending() {
+  const pending = _zfPending;
+  _zfPending = [];
+  pending.forEach(({ g, cardIds }) => {
+    maybeStartZiflow(g, { plans: cardIds.map(id => ({ card_id: id, status: 'ok' })) });
+  });
 }
 
-function trackZiflowRun(runId, pipeId, first) {
-  zfRuns.set(runId, { pipeId, timer: null });
-  renderZiflowRun(runId, first);
+function zfBoardLine(g, text, isError) {
+  const el = g.el.querySelector('.pg-zf-status');
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle('zf-err', !!isError);
+}
+
+function trackZiflowRun(runId, g, ids) {
+  ids.forEach(id => { zfCard(id).activeRun = runId; });
+  zfRuns.set(runId, { g, timer: null });
+  paintAllZf();
+  zfBoardLine(g, `Ziflow: moving review stages in the background. You can keep working.`);
   const poll = async () => {
     let run;
     try { run = await api(`/api/ziflow/runs/${encodeURIComponent(runId)}`); }
     catch (e) { run = null; }
-    if (!zfRuns.has(runId)) return;
-    if (run) renderZiflowRun(runId, run);
-    if (!run || run.status === 'running') zfRuns.get(runId).timer = setTimeout(poll, 2000);
-    else finishZiflowRun(runId, run);
+    const entry = zfRuns.get(runId);
+    if (!entry) return;
+    if (run) {
+      (run.items || []).forEach(it => { zfCard(it.card_id).results.set(it.key, it); });
+      if (run.status === 'running') {
+        zfBoardLine(g, `Ziflow: moving review stages, ${run.finished || 0} of ${run.total} done. You can keep working.`);
+      }
+    }
+    if (!run || run.status === 'running') {
+      paintAllZf();
+      entry.timer = setTimeout(poll, 2000);
+      return;
+    }
+    ids.forEach(id => {
+      const st = zfCard(id);
+      if (st.activeRun === runId) st.activeRun = null;
+      st.lastRun = runId;
+    });
+    zfRuns.delete(runId);
+    paintAllZf();
+    finishZiflowRun(g, run);
   };
   zfRuns.get(runId).timer = setTimeout(poll, 1500);
 }
 
-function renderZiflowRun(runId, run) {
-  const box = zfRunBox(run.pipe_id || zfRuns.get(runId).pipeId);
-  const total = run.total || 0, doneN = run.finished || 0;
+function finishZiflowRun(g, run) {
   const k = run.counts || {};
-  const board = escapeHtml(run.board || 'This board');
-  if (run.status === 'running') {
-    const pct = total ? Math.round(100 * doneN / total) : 0;
-    box.innerHTML = `<b>${board}:</b> ${run.retry_of ? 'retrying' : 'moving'} Ziflow reviews, ${doneN} of ${zfPlural(total, 'stage')} done` +
-      `<div class="zf-bar" role="progressbar" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${doneN}"><i style="width:${pct}%"></i></div>`;
-    return;
-  }
   const moved = (k['done'] || 0) + (k['already done'] || 0);
-  const failed = (run.items || []).filter(i => i.result === 'failed');
-  const skipped = (run.items || []).filter(i => i.result === 'skipped');
-  let html = `<b>${board}:</b> ${run.retry_of ? 'retry done, ' : ''}${zfPlural(moved, 'Ziflow review stage')} moved to ${escapeHtml(zfName(run.new_label))}`;
-  if (skipped.length) html += `, ${skipped.length} left alone because they changed since the scan`;
-  if (failed.length) html += `, <span class="zf-err">${failed.length} failed</span>`;
-  html += '. Refresh Slipstream in a few seconds to see the review tasks.';
-  if (skipped.length || failed.length) {
-    html += '<ul>' + failed.concat(skipped).map(i =>
-      `<li>${escapeHtml(i.proof)}, ${escapeHtml(i.stage)}: ${escapeHtml(i.detail || i.result)}</li>`).join('') + '</ul>';
-  }
-  box.innerHTML = html;
-  if (failed.length) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'ghost sm';
-    btn.textContent = 'Retry Ziflow';
-    btn.style.marginTop = '8px';
-    btn.addEventListener('click', async () => {
-      btn.disabled = true;
-      try {
-        const data = await api('/api/ziflow/retry', { run_id: runId, operator_email: operatorEmail });
-        if (data.run_id) trackZiflowRun(data.run_id, run.pipe_id, data);
-      } catch (e) {
-        btn.disabled = false;
-        box.appendChild(alertEl('error', escapeHtml(e.message || e)));
-      }
-    });
-    box.appendChild(btn);
+  const failed = k['failed'] || 0;
+  const lead = run.retry_of ? 'Ziflow retry' : 'Ziflow';
+  zfBoardLine(g, failed
+    ? `${lead}: ${zfPlural(moved, 'review stage')} moved, ${failed} didn't. Use Retry on the job.`
+    : `${lead}: ${zfPlural(moved, 'review stage')} moved. Review tasks show in Slipstream within a minute.`, !!failed);
+  try { loadHistory(); } catch (e) {}
+  try { loadNotifications(); } catch (e) {}
+  if (document.hidden) {
+    if (!_zfBaseTitle) _zfBaseTitle = document.title;
+    document.title = `(1) ${failed ? 'Ziflow needs a retry' : 'Ziflow done'} · ${_zfBaseTitle}`;
   }
 }
 
-function finishZiflowRun(runId, run) {
-  zfRuns.delete(runId);
-  try { loadHistory(); } catch (e) {}
-  const notify = $('zfNotify');
-  if (notify && notify.checked && 'Notification' in window && Notification.permission === 'granted') {
-    const k = run.counts || {};
-    const moved = (k['done'] || 0) + (k['already done'] || 0);
-    const failed = k['failed'] || 0;
-    try {
-      new Notification('Assignee Swap', {
-        body: `Ziflow reviews moved in ${run.board || 'this board'}: ${moved} done` + (failed ? `, ${failed} failed` : '') + '.',
-      });
-    } catch (e) {}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && _zfBaseTitle) {
+    document.title = _zfBaseTitle;
+    _zfBaseTitle = '';
+  }
+});
+
+async function retryZiflow(runId, btn) {
+  const entry = Array.from(wizGroups.values()).find(gr => gr.el.contains(btn));
+  btn.disabled = true;
+  try {
+    const data = await api('/api/ziflow/retry', { run_id: runId, operator_email: operatorEmail });
+    if (!data.run_id) { btn.disabled = false; return; }
+    // The cards whose stages failed in that run.
+    const ids = [];
+    zfCardRuns.forEach((st, id) => {
+      if (st.lastRun !== runId) return;
+      let had = false;
+      st.results.forEach((r, key) => { if (r.result === 'failed') { st.results.delete(key); had = true; } });
+      if (had) ids.push(id);
+    });
+    if (entry) trackZiflowRun(data.run_id, entry, ids);
+  } catch (e) {
+    btn.disabled = false;
+    if (entry) zfBoardLine(entry, `Ziflow retry didn't start: ${e.message || e}`, true);
   }
 }
+
+$('pipeGroups').addEventListener('click', (e) => {
+  const b = e.target.closest('.zf-retry');
+  if (b) retryZiflow(b.dataset.runId, b);
+});
 
 // Replace mode: the leaver is Account Manager / Traffic Manager on jobs that
 // have child cards on boards that weren't ticked in step 2.
@@ -2998,6 +3125,7 @@ function createPipeGroup(evt) {
             <th>Card</th>
             <th style="width: 180px;">Phase</th>
             <th>Change</th>
+            ${zfColumnOn() ? '<th style="width: 140px;">Ziflow</th>' : ''}
             <th style="width: 96px;">Status</th>
           </tr>
         </thead>
@@ -3010,6 +3138,7 @@ function createPipeGroup(evt) {
       <button class="ghost pg-cancel hidden">Cancel</button>
       <span class="spinner pg-spin"></span>
       <span class="small pg-apply-status"></span>
+      <span class="small pg-zf-status"></span>
     </div>
   `;
   $('pipeGroups').appendChild(el);
@@ -3237,8 +3366,24 @@ function askApplyGroup(g) {
       'All existing assignees will remain. Are you sure?';
   } else {
     $('confirmText').textContent =
-      `This will modify ${ids.length} card${ids.length === 1 ? '' : 's'} in “${g.name}”. ` +
-      'This action cannot be undone. Are you sure?';
+      `This changes ${ids.length} job${ids.length === 1 ? '' : 's'} in \u201c${g.name}\u201d and can't be undone.`;
+  }
+  const sum = $('confirmSum');
+  if (wizOperation === 'replace' && wizUsers) {
+    const ou = wizUsers.old_user, nu = wizUsers.new_user;
+    sum.innerHTML = `<div><small>Jobs</small><b>${ids.length}</b></div>` +
+      `<div><small>From</small><b>${escapeHtml(ou.name || ou.email)}</b></div>` +
+      `<div><small>To</small><b>${escapeHtml(nu.name || nu.email)}</b></div>`;
+    sum.classList.remove('hidden');
+  } else {
+    sum.classList.add('hidden');
+  }
+  const zf = zfConfirmInfo(ids);
+  $('zfConfirm').classList.toggle('hidden', !zf);
+  if (zf) {
+    $('zfConfirmText').textContent = zf.text;
+    $('zfConfirmCb').checked = zf.enabled;
+    $('zfConfirmCb').disabled = !zf.enabled;
   }
   // Opt-in cover memory (add operation only, and only when the server has a
   // Sheet to store it in). Values persist across per-pipe applies so one
@@ -3264,6 +3409,7 @@ $('confirmGo').addEventListener('click', async () => {
   _pendingApplyGroup = null;
   $('confirmModal').classList.add('hidden');
   if (!g || !g.token) return;
+  g.zfMove = !$('zfConfirm').classList.contains('hidden') && $('zfConfirmCb').checked && !$('zfConfirmCb').disabled;
   const cover = ((wizOperation === 'add' || wizOperation === 'assign') && coversEnabled && $('coverSaveCb').checked) ? {
     save: true,
     batch_id: (wizCoverBatchId = wizCoverBatchId || newBatchId()),
@@ -3458,12 +3604,14 @@ function buildPlanRows(p, i, mode, showMeta) {
     </td>
     <td>${escapeHtml(p.phase_name || '?')}</td>
     <td>${acts}</td>
+    ${zfColumnOn() ? `<td class="zf-cell" data-card-id="${escapeAttr(p.card_id)}">${zfCellHtml(p.card_id)}</td>` : ''}
     <td>${statusHtml}</td>
   `;
   const detail = document.createElement('tr');
   detail.className = 'detail-row';
   detail.style.display = 'none';
-  detail.innerHTML = `<td></td><td></td><td colspan="4">${detailHtml(p)}</td>`;
+  detail.innerHTML = `<td></td><td></td><td colspan="${zfColumnOn() ? 5 : 4}">${detailHtml(p)}` +
+    `<div class="zf-stages-slot">${zfColumnOn() ? zfStagesHtml(p.card_id) : ''}</div></td>`;
   return { main, detail };
 }
 
@@ -4569,7 +4717,8 @@ def _build_app(config_path: str) -> Flask:
             # Your own changes that fully worked are noise in the bell (you
             # already know about them; History has them). Keep your own
             # failures, and everything other people did.
-            if viewer and normalize_email(change.get("operator_email")) == viewer and not failed:
+            if (viewer and normalize_email(change.get("operator_email")) == viewer and not failed
+                    and change.get("mode") != "ziflow"):
                 continue
             notifications.append({
                 "id": "change:" + (change.get("run_id") or f"{change.get('ts')}:{change.get('pipe_id')}:{change.get('mode')}"),
@@ -5141,6 +5290,8 @@ def _build_app(config_path: str) -> Flask:
                         )
                     except UserResolutionError:
                         new_u = None  # the Pipefy scan reports this itself
+                    if new_u is not None:
+                        yield json.dumps({"type": "ziflow_enabled"}) + "\n"
                 total_plans = 0
                 pipes_scanned = 0
                 # Replace mode: jobs where the leaver is swapped as Account
