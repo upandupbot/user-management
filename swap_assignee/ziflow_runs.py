@@ -71,6 +71,7 @@ def plan_view(token: str) -> Dict[str, Any]:
         bid = boards.get(c.card_id, "")
         by_board[bid] = by_board.get(bid, 0) + 1
         changes.append({"proof": c.proof_name, "stage": c.stage_name, "status": c.stage_status,
+                        "card_id": str(c.card_id or ""),
                         "primary": c.was_primary, "board_id": bid, "board": names.get(bid, "")})
     return {
         "token": token,

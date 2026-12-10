@@ -91,12 +91,15 @@ def test_scan_plans_ziflow_for_ticked_boards_only(monkeypatch):
     events = _scan(client)
     types = [e["type"] for e in events]
     assert "ziflow_checking" in types and types[-1] == "all_done"
+    # The page learns Ziflow is on before any board is scanned, for the Ziflow column.
+    assert types.index("ziflow_enabled") < types.index("pipe_start")
     zf = next(e for e in events if e["type"] == "ziflow_plan")
     assert zf["summary"]["stages_to_change"] == 2 and zf["by_board"] == {"1": 2}
     reasons = {(x["proof"], x["reason"]) for x in zf["skipped"]}
     assert ("dydxtest p2", "Job is on a board that wasn't ticked") in reasons
     assert ("dydxtest p3", "Proof is finished") in reasons
     assert zf["new"].startswith("Robyn")
+    assert {c["card_id"] for c in zf["changes"]} == {"1001"}
 
 
 def test_no_ziflow_without_a_token(monkeypatch):
@@ -137,6 +140,12 @@ def test_run_moves_the_boards_stages_records_history_and_does_not_repeat(monkeyp
     groups = group_changes(rows)
     assert len(groups) == 1 and groups[0]["mode"] == "ziflow"
     assert "took over Kate's Ziflow reviews" in change_sentence(groups[0])
+
+    # Your own finished Ziflow run reaches the bell (it ran in the background).
+    with client.session_transaction() as sess:
+        sess["operator_email"] = "op@dydx.digital"
+    notes = client.get("/api/notifications").get_json()["notifications"]
+    assert any(n["title"] == "Ziflow reviews moved" for n in notes)
 
 
 def test_failed_stage_can_be_retried(monkeypatch):
@@ -205,3 +214,5 @@ def test_history_mode_and_filter_option():
     page = web.render_index_html("/user-management", "")
     assert '<option value="ziflow">Ziflow reviews moved</option>' in page
     assert 'id="ziflowCard"' in page and "function maybeStartZiflow" in page
+    assert 'id="zfConfirmCb"' in page and 'id="zfDevSkipped"' in page
+    assert "Notify me in this browser" not in page and "Left alone (" not in page
