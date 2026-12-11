@@ -243,6 +243,8 @@ class DbCoverStore:
             cards = self._cards(conn)
         by_batch: Dict[str, Dict[str, Any]] = {}
         for card in cards:
+            if (card.get("scope") or "") == "ziflow":
+                continue  # Ziflow stages saved with a card aren't extra cards
             agg = by_batch.setdefault(card["batch_id"], {"active": 0, "removed": 0, "pipes": set()})
             key = "active" if (card.get("status") or STATUS_ACTIVE) == STATUS_ACTIVE else "removed"
             agg[key] += 1
