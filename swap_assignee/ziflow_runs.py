@@ -75,6 +75,7 @@ def plan_view(token: str) -> Dict[str, Any]:
                         "primary": c.was_primary, "board_id": bid, "board": names.get(bid, "")})
     return {
         "token": token,
+        "kind": plan.kind,
         "summary": plan.summary(),
         "by_board": by_board,
         "changes": changes,
@@ -85,6 +86,11 @@ def plan_view(token: str) -> Dict[str, Any]:
 
 def board_of(token: str, change: StageChange) -> str:
     return _PLANS[token]["card_boards"].get(change.card_id, "")
+
+
+def board_name(token: str, pipe_id: str) -> str:
+    p = _PLANS.get(token)
+    return (p or {}).get("board_names", {}).get(str(pipe_id), "")
 
 
 def start_run(
@@ -98,19 +104,22 @@ def start_run(
     pause: float = 1.0,
     only_keys: Optional[set] = None,
     retry_of: str = "",
+    meta: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
-    """Start moving reviewers for one board's proofs. Returns the run id, or
-    None if there is nothing (left) to do. ``card_ids`` limits it to proofs
-    of those job cards: the cards the Apply actually changed, so unticked
-    cards keep their reviewers. Each stage is started at most once per plan,
-    unless retried."""
+    """Start the Ziflow changes for one board's proofs (``pipe_id`` "" for
+    every board, as an undo does). Returns the run id, or None if there is
+    nothing (left) to do. ``card_ids`` limits it to proofs of those job
+    cards: the cards the Apply actually changed, so unticked cards keep
+    their reviewers. Each stage is started at most once per plan, unless
+    retried. ``meta`` is kept on the run (and its retries) for the caller,
+    e.g. the saved change an addition belongs to."""
     with _LOCK:
         p = _PLANS.get(token)
         if p is None:
             raise KeyError("This scan has expired. Find their jobs again.")
         plan: ZiflowPlan = p["plan"]
         todo = [c for c in plan.changes
-                if p["card_boards"].get(c.card_id, "") == str(pipe_id)
+                if (not pipe_id or p["card_boards"].get(c.card_id, "") == str(pipe_id))
                 and (card_ids is None or str(c.card_id) in card_ids)
                 and (only_keys is not None and change_key(c) in only_keys
                      or only_keys is None and change_key(c) not in p["started"])]
@@ -119,8 +128,9 @@ def start_run(
         p["started"].update(change_key(c) for c in todo)
         run_id = secrets.token_hex(6)
         run = {
-            "id": run_id, "token": token, "pipe_id": str(pipe_id),
-            "board": p["board_names"].get(str(pipe_id), ""), "operator_email": operator_email,
+            "id": run_id, "token": token, "pipe_id": str(pipe_id or ""), "kind": plan.kind,
+            "meta": dict(meta or {}),
+            "board": p["board_names"].get(str(pipe_id), "") if pipe_id else "", "operator_email": operator_email,
             "old_email": plan.old_email, "new_email": plan.new_email,
             "old_label": p["old_label"], "new_label": p["new_label"],
             "status": "running", "started_at": time.time(), "finished_at": None, "retry_of": retry_of,
@@ -142,6 +152,7 @@ def retry_failed(run_id: str, **kw) -> Optional[str]:
         if run["status"] == "running":
             raise ValueError("That run is still going.")
         keys = {i["key"] for i in run["items"] if i["result"] == RESULT_FAILED}
+    kw.setdefault("meta", run.get("meta"))
     return start_run(run["token"], run["pipe_id"], only_keys=keys, retry_of=run_id, **kw) if keys else None
 
 
@@ -150,7 +161,7 @@ def run_status(run_id: str) -> Optional[Dict[str, Any]]:
         run = _RUNS.get(run_id)
         if run is None:
             return None
-        out = {k: v for k, v in run.items() if k not in ("token",)}
+        out = {k: v for k, v in run.items() if k not in ("token", "meta")}
         out["items"] = list(run["items"])
         out["counts"] = dict(run["counts"])
         out["finished"] = len(run["items"])

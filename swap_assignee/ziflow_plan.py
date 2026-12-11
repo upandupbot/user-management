@@ -20,9 +20,18 @@ The rules (agreed in the build plan, checked live on 9 Dec 2026):
   old person was the primary decision maker, the new person becomes it.
 - The bot account is never added, removed or made primary.
 
+``plan_reviewer_add()`` does the same for the add modes (Add co-assignee
+and Add to a client's cards): the new person joins the open stages of the
+person they're added next to, with the same rights. Primary decision maker
+never changes, and a stage they're already on is left as is.
+
+``plan_reviewer_remove()`` undoes a saved addition: it takes the person off
+exactly the stages this tool added them to. A finished stage, one they've
+already decided on, or one where they've become primary is left alone.
+
 ``apply_stage_change()`` reads the proof again just before writing and
-re-plans that one stage, so running a swap twice never makes a change
-twice: a stage that's already swapped is reported as done.
+re-plans that one stage, so running a change twice never makes it twice:
+a stage that's already changed is reported as done.
 """
 from __future__ import annotations
 
@@ -51,6 +60,13 @@ SKIP_NO_ACCESS = "Job card can't be read in Pipefy"
 SKIP_STAGE_FINISHED = "Stage is finished"
 SKIP_DECIDED = "They've already made their decision on this stage"
 SKIP_NEW_CANT_DECIDE = "New person is on this stage without decision rights"
+SKIP_ALREADY_ON = "Already a reviewer on this stage"
+SKIP_IS_PRIMARY = "They're primary decision maker on this stage"
+
+# What a change does to a stage.
+KIND_SWAP = "swap"      # replace: old person out, new person in
+KIND_ADD = "add"        # add modes: new person joins next to someone
+KIND_REMOVE = "remove"  # undo of a saved addition: person comes off
 
 
 @dataclass
@@ -64,6 +80,9 @@ class StageChange:
     was_primary: bool
     new_already_on_stage: bool
     body: Dict[str, Any]
+    kind: str = KIND_SWAP
+    # KIND_ADD: whose rights the new person copies on this stage.
+    anchor_email: str = ""
 
 
 @dataclass
@@ -81,6 +100,7 @@ class ZiflowPlan:
     new_email: str
     changes: List[StageChange] = field(default_factory=list)
     skipped: List[Skip] = field(default_factory=list)
+    kind: str = KIND_SWAP
 
     @property
     def proof_ids(self) -> List[str]:
@@ -131,10 +151,67 @@ def stage_swap_body(stage: Dict[str, Any], old_email: str, new_email: str) -> Op
         if new is None:
             body["final_status_calculation"] = {"type": "primary_decision_maker", "reviewer_email": new_email}
         elif new.get("decision"):
-            # Already on the stage: point at their own entry here, not by email.
-            body["final_status_calculation"] = {"type": "primary_decision_maker", "reviewer_id": new["id"]}
+            # Already on the stage: Ziflow wants the email here, not their id.
+            body["final_status_calculation"] = {"type": "primary_decision_maker", "reviewer_email": new_email}
         else:
             raise ValueError(SKIP_NEW_CANT_DECIDE)
+    return body
+
+
+def _keep_primary(stage: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The stage's primary decision maker, stated again so a members
+    update can't drop it. None if the stage has no primary. Ziflow wants
+    the reviewer's email here (it refuses an id with a 422)."""
+    pr = primary_of(stage)
+    if pr["type"] != "primary_decision_maker":
+        return None
+    email = pr["email"] or next((member_email(m) for m in stage.get("members") or []
+                                 if pr["id"] and str(m.get("id")) == pr["id"]), "")
+    return {"type": "primary_decision_maker", "reviewer_email": email} if email else None
+
+
+def _is_primary(stage: Dict[str, Any], member: Dict[str, Any], email: str) -> bool:
+    pr = primary_of(stage)
+    return pr["type"] == "primary_decision_maker" and (
+        pr["email"] == email or bool(pr["id"] and pr["id"] == str(member.get("id"))))
+
+
+def stage_add_body(stage: Dict[str, Any], anchor_email: str, new_email: str) -> Optional[Dict[str, Any]]:
+    """The PUT body that adds ``new_email`` to this stage with the same
+    rights as ``anchor_email``, or None if there's nothing to do (the
+    anchor isn't on it, or the new person already is). Primary stays."""
+    anchor_email, new_email = _norm(anchor_email), _norm(new_email)
+    anchor = find_member(stage, anchor_email)
+    if anchor is None or find_member(stage, new_email) is not None:
+        return None
+    members: List[Dict[str, Any]] = [{"id": m["id"]} for m in stage.get("members") or []]
+    added = {"email": new_email}
+    for right in RIGHTS:
+        if right in anchor and anchor[right] is not None:
+            added[right] = anchor[right]
+    added.setdefault("decision", True)
+    members.append(added)
+    body: Dict[str, Any] = {"id": stage["id"], "members": members}
+    keep = _keep_primary(stage)
+    if keep:
+        body["final_status_calculation"] = keep
+    return body
+
+
+def stage_remove_body(stage: Dict[str, Any], email: str) -> Optional[Dict[str, Any]]:
+    """The PUT body that takes ``email`` off this stage, or None if they're
+    not on it. Raises ValueError if they're its primary decision maker."""
+    email = _norm(email)
+    who = find_member(stage, email)
+    if who is None:
+        return None
+    if _is_primary(stage, who, email):
+        raise ValueError(SKIP_IS_PRIMARY)
+    body: Dict[str, Any] = {"id": stage["id"], "members": [
+        {"id": m["id"]} for m in stage.get("members") or [] if member_email(m) != email]}
+    keep = _keep_primary(stage)
+    if keep:
+        body["final_status_calculation"] = keep
     return body
 
 
@@ -198,6 +275,110 @@ def plan_reviewer_swap(
                 new_already_on_stage=find_member(stage, new_email) is not None,
                 body=body,
             ))
+    return plan
+
+
+def plan_reviewer_add(
+    proofs_by_anchor: Dict[str, Iterable[Dict[str, Any]]],
+    new_email: str,
+    *,
+    card_anchors: Optional[Dict[str, Set[str]]] = None,
+    card_boards: Optional[Dict[str, str]] = None,
+    ticked_boards: Optional[Set[str]] = None,
+    unreadable_cards: Optional[Set[str]] = None,
+) -> ZiflowPlan:
+    """Plan adding ``new_email`` to the open stages of the people they're
+    added next to. ``proofs_by_anchor`` maps each of those people's email to
+    the proofs they review.
+
+    Add co-assignee: one anchor, every proof of theirs on a ticked board.
+    Add to a client's cards: ``card_anchors`` maps each matched job card to
+    the people in the chosen role on it; only those cards' proofs count,
+    and only stages that card's people are on."""
+    new_email = _norm(new_email)
+    if not new_email:
+        raise ValueError("Need the person to add")
+    if new_email == BOT_EMAIL:
+        raise ValueError("The bot account can't be added")
+    by_anchor: Dict[str, List[Dict[str, Any]]] = {}
+    for a, proofs in proofs_by_anchor.items():
+        if _norm(a) and _norm(a) not in (BOT_EMAIL, new_email):
+            by_anchor.setdefault(_norm(a), []).extend(proofs or [])
+    anchors = sorted(by_anchor)
+    plan = ZiflowPlan(anchors[0] if len(anchors) == 1 and card_anchors is None else "", new_email, kind=KIND_ADD)
+    card_boards = {str(k): str(v) for k, v in (card_boards or {}).items()}
+    ticked = {str(b) for b in ticked_boards} if ticked_boards is not None else None
+    unreadable = {str(c) for c in unreadable_cards or ()}
+    wanted = None if card_anchors is None else {
+        str(k): {_norm(e) for e in v} for k, v in card_anchors.items()}
+    planned: Set[tuple] = set()
+    skipped_seen: Set[tuple] = set()
+
+    for anchor in anchors:
+        for proof in by_anchor[anchor]:
+            pid, name = str(proof.get("id") or ""), str(proof.get("name") or "")
+            card = proof_card_id(proof)
+
+            def skip(reason, stage_name=""):
+                key = (pid, stage_name, reason)
+                if key not in skipped_seen:
+                    skipped_seen.add(key)
+                    plan.skipped.append(Skip(pid, name, card, reason, stage_name))
+
+            stages = [s for s in proof.get("stages") or [] if find_member(s, anchor)]
+            if not stages:
+                continue
+            if wanted is not None and anchor not in wanted.get(card, ()):
+                continue  # not one of the matched jobs, or not this job's person
+            if proof.get("locked"):
+                skip(SKIP_PROOF_LOCKED); continue
+            if proof.get("archived") or status_of(proof) not in OPEN_PROOF:
+                skip(SKIP_PROOF_FINISHED); continue
+            if not card:
+                skip(SKIP_NO_JOB); continue
+            if card in unreadable:
+                skip(SKIP_NO_ACCESS); continue
+            if ticked is not None and card_boards.get(card) not in ticked:
+                skip(SKIP_BOARD); continue
+            for stage in stages:
+                sid, sname, sstatus = str(stage["id"]), str(stage.get("name") or ""), status_of(stage)
+                if (pid, sid) in planned:
+                    continue
+                if sstatus not in OPEN_STAGE:
+                    skip(SKIP_STAGE_FINISHED, sname); continue
+                if find_member(stage, new_email) is not None:
+                    skip(SKIP_ALREADY_ON, sname); continue
+                body = stage_add_body(stage, anchor, new_email)
+                if body is None:
+                    continue
+                planned.add((pid, sid))
+                plan.changes.append(StageChange(
+                    proof_id=pid, proof_name=name, card_id=card, stage_id=sid,
+                    stage_name=sname, stage_status=sstatus, was_primary=False,
+                    new_already_on_stage=False, body=body, kind=KIND_ADD, anchor_email=anchor,
+                ))
+    return plan
+
+
+def plan_reviewer_remove(stages: Iterable[Dict[str, Any]], email: str) -> ZiflowPlan:
+    """Undo a saved addition: take ``email`` off the stages listed, each
+    {proof_id, stage_id, proof_name, stage_name, card_id}. Nothing is read
+    here; each stage is checked just before it changes."""
+    email = _norm(email)
+    if not email or email == BOT_EMAIL:
+        raise ValueError("Need the person to take off")
+    plan = ZiflowPlan(email, "", kind=KIND_REMOVE)
+    seen: Set[tuple] = set()
+    for s in stages:
+        pid, sid = str(s.get("proof_id") or ""), str(s.get("stage_id") or "")
+        if not pid or not sid or (pid, sid) in seen:
+            continue
+        seen.add((pid, sid))
+        plan.changes.append(StageChange(
+            proof_id=pid, proof_name=str(s.get("proof_name") or ""), card_id=str(s.get("card_id") or ""),
+            stage_id=sid, stage_name=str(s.get("stage_name") or ""), stage_status="",
+            was_primary=False, new_already_on_stage=False, body={}, kind=KIND_REMOVE,
+        ))
     return plan
 
 
@@ -267,6 +448,10 @@ def apply_stage_change(ziflow_client: Any, change: StageChange, old_email: str, 
         return {"result": RESULT_SKIPPED, "detail": "Stage no longer exists"}
     if status_of(stage) not in OPEN_STAGE:
         return {"result": RESULT_SKIPPED, "detail": SKIP_STAGE_FINISHED}
+    if change.kind == KIND_ADD:
+        return _apply_add(ziflow_client, change, stage, change.anchor_email or old_email, new_email)
+    if change.kind == KIND_REMOVE:
+        return _apply_remove(ziflow_client, change, stage, old_email)
     old = find_member(stage, old_email)
     if old is None:
         if find_member(stage, new_email) is not None:
@@ -280,3 +465,28 @@ def apply_stage_change(ziflow_client: Any, change: StageChange, old_email: str, 
         return {"result": RESULT_SKIPPED, "detail": str(exc)}
     ziflow_client.update_stage(change.proof_id, change.stage_id, body)
     return {"result": RESULT_DONE, "detail": "Swapped" + (" and made primary" if "final_status_calculation" in body else "")}
+
+
+def _apply_add(ziflow_client: Any, change: StageChange, stage: Dict[str, Any],
+               anchor_email: str, new_email: str) -> Dict[str, str]:
+    if find_member(stage, new_email) is not None:
+        return {"result": RESULT_ALREADY, "detail": "Already on this stage"}
+    if find_member(stage, anchor_email) is None:
+        return {"result": RESULT_SKIPPED, "detail": "The person they were added next to is no longer on this stage"}
+    body = stage_add_body(stage, anchor_email, new_email)
+    ziflow_client.update_stage(change.proof_id, change.stage_id, body)
+    return {"result": RESULT_DONE, "detail": "Added"}
+
+
+def _apply_remove(ziflow_client: Any, change: StageChange, stage: Dict[str, Any], email: str) -> Dict[str, str]:
+    who = find_member(stage, email)
+    if who is None:
+        return {"result": RESULT_ALREADY, "detail": "Already off this stage"}
+    if str(who.get("decision_status") or "").strip().lower() not in UNDECIDED:
+        return {"result": RESULT_SKIPPED, "detail": SKIP_DECIDED}
+    try:
+        body = stage_remove_body(stage, email)
+    except ValueError as exc:
+        return {"result": RESULT_SKIPPED, "detail": str(exc)}
+    ziflow_client.update_stage(change.proof_id, change.stage_id, body)
+    return {"result": RESULT_DONE, "detail": "Removed"}
