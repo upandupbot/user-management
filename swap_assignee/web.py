@@ -7,8 +7,9 @@ then open http://127.0.0.1:5000 in a browser.
 Hosted use (Render / Fly.io):
     gunicorn -w 1 --threads 8 -b 0.0.0.0:$PORT 'swap_assignee.web:create_app()'
 Set SWAP_WEB_PASSWORD to require a shared password + company email before the
-UI (and every API route) can be used. Keep a single worker process — preview
-plans and the log ring live in process memory.
+UI (and every API route) can be used. Keep a single worker process — the live
+log and the sign-in limit live in process memory. Changes run as background
+jobs (jobs.py), here or in a separate worker (worker.py).
 
 This is a thin wrapper around the same functions the CLI uses
 (`_resolve_users`, `discover_assignee_fields`, `iter_cards`, `plan_card`,
@@ -24,6 +25,7 @@ import html
 import os
 import re
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -56,6 +58,8 @@ from .pipefy_client import PipefyClient
 from .swap_engine import (
     DEFAULT_EXCLUDED_PHASES,
     card_older_than,
+    card_plan_from_dict,
+    card_plan_to_dict,
     execute_plan,
     is_review_task_card,
     plan_assign_card,
@@ -76,6 +80,7 @@ from .audit import (
     email_domain,
     is_allowed_email,
     _record_epoch,
+    default_store_path,
     normalize_email,
     record_swap,
 )
@@ -83,6 +88,7 @@ from .sheets_sink import build_sheet_sink
 from .cover_store import build_cover_store
 from .db_store import build_db_stores
 from . import ziflow_runs
+from .jobs import FINISHED, JOB_QUEUED, JobControl, JobRunner, JobStore
 from .ziflow_client import build_ziflow_client, proof_card_id
 from .ziflow_plan import (
     KIND_ADD,
@@ -357,22 +363,34 @@ def _install_log_capture() -> None:
     if root.level == logging.NOTSET:
         root.setLevel(logging.INFO)
 
-# In-memory store of previewed plans keyed by an opaque token.
-# Single-user local tool — fine to hold this in process memory.
-_PREVIEW_STORE: Dict[str, Dict[str, Any]] = {}
+# How long a scan can be applied for. Its plan is kept in the database
+# (see jobs.py), so it survives a restart.
 _PREVIEW_TTL_SECONDS = 30 * 60  # 30 minutes
-_PREVIEW_MAX_ENTRIES = 20  # cap resident plan memory on small instances
-
-# Cancellation flags for in-flight applies, keyed by client-generated apply_id.
-# Checked between cards; requires the single-worker deployment (threads share it).
-_APPLY_CANCEL: set = set()
-_APPLY_CANCEL_LOCK = threading.Lock()
+# Changes the background worker runs at the same time.
+JOB_CONCURRENCY = 3
 
 
-# Curated list of pipes shown in the "Pipe" dropdown and probed by the
-# "Find pipes" discovery scan. Add new entries here (or use the
-# "Other (enter ID)…" option in the UI to type one ad-hoc).
-# Source of truth lives in PIPES.md.
+def _build_job_store(database, url_prefix: str):
+    """(JobStore, run jobs in this process?) for this copy of the app.
+
+    ``SWAP_JOB_WORKER=external`` (set in the service file) means a separate
+    worker process runs the jobs. Otherwise, or when the shared database
+    can't be used, the app runs its own from a queue only it reads: a
+    laptop pointed at the live database must never run live jobs."""
+    external = (os.environ.get("SWAP_JOB_WORKER") or "").strip().lower() == "external"
+    queue = (os.environ.get("SWAP_JOB_QUEUE") or "").strip()
+    shared = queue or url_prefix.strip("/") or "user-management"
+    own = queue or f"{shared}@{socket.gethostname()}"
+    if database is not None:
+        try:
+            return JobStore(database.engine, queue=shared if external else own), not external
+        except Exception as exc:  # noqa: BLE001 - never block app start
+            reason = str(getattr(exc, "orig", None) or exc).splitlines()[0][:200]
+            log.error("Could not set up background jobs in the shared database: %s", reason)
+    path = default_store_path().with_suffix(".jobs.sqlite")
+    return JobStore.from_file(path, queue=f"{own}-local"), True
+
+
 KNOWN_PIPES: List[Dict[str, str]] = [
     {"id": "305705781", "name": "Account Management"},
     {"id": "305709782", "name": "Creative"},
@@ -384,16 +402,6 @@ KNOWN_PIPES: List[Dict[str, str]] = [
     {"id": "305723961", "name": "Social Community Management"},
     {"id": "305709783", "name": "Strategy"},
 ]
-
-
-def _gc_preview_store() -> None:
-    now = time.time()
-    expired = [k for k, v in _PREVIEW_STORE.items() if now - v["created_at"] > _PREVIEW_TTL_SECONDS]
-    for k in expired:
-        _PREVIEW_STORE.pop(k, None)
-    while len(_PREVIEW_STORE) > _PREVIEW_MAX_ENTRIES:
-        oldest = min(_PREVIEW_STORE, key=lambda k: _PREVIEW_STORE[k]["created_at"])
-        _PREVIEW_STORE.pop(oldest, None)
 
 
 def _norm_role_label(label: str) -> str:
@@ -1615,6 +1623,7 @@ INDEX_HTML = r"""<!doctype html>
 
     /* Alerts: white card with a coloured edge, so the text always reads */
     .alert { background: #fff; color: var(--ink); border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 0 6px 6px 0; padding: 12px 14px; font-size: 13.5px; }
+    .bg-job { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 10px; }
     .alert.error { background: #fff; border-color: var(--line); border-left-color: var(--coral); color: var(--orange-ink); font-weight: 600; }
     .alert.warn { background: #fff; border-color: var(--line); border-left-color: var(--warn); color: var(--ink); }
     .alert.ok { background: #fff; border-color: var(--line); border-left-color: var(--ink); color: var(--ink); }
@@ -1744,6 +1753,9 @@ __ENV_BANNER__
 </section>
 
 <main class="wrap">
+
+  <!-- Changes still running (or finished) from before the page was opened -->
+  <div id="bgJobs" aria-live="polite"></div>
 
   <!-- Step 1: who -->
   <section class="panel">
@@ -2118,6 +2130,96 @@ async function api(path, body) {
   if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
   return data;
 }
+// ---------- background changes ----------
+// An Apply or undo runs on the server as a job. Closing the page doesn't
+// stop it; the next visit shows it in the strip at the top.
+const _watchedJobs = new Set();   // jobs this page is already following itself
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+async function followJob(jobId, onProgress) {
+  _watchedJobs.add(jobId);
+  let misses = 0;
+  for (let n = 0; ; n++) {
+    await sleep(n === 0 ? 400 : misses ? 3000 : 1200);
+    let job;
+    try {
+      job = await api(`/api/jobs/${encodeURIComponent(jobId)}`, { operator_email: operatorEmail });
+      misses = 0;
+    } catch (e) {
+      if (++misses < 20) continue;   // about a minute: long enough for a restart
+      _watchedJobs.delete(jobId);
+      throw new Error('Lost contact with the server. The change carries on there; reload the page to see it.');
+    }
+    if (['done', 'cancelled', 'failed'].includes(job.status)) {
+      markJobSeen(jobId);
+      return job;
+    }
+    if (onProgress) onProgress(job);
+  }
+}
+function markJobSeen(jobId) {
+  api(`/api/jobs/${encodeURIComponent(jobId)}/seen`, { operator_email: operatorEmail }).catch(() => {});
+}
+const JOB_WORDS = {
+  apply: { going: 'Applying changes', done: 'Changes applied', unit: 'card' },
+  undo: { going: 'Undoing a saved change', done: 'Undo finished', unit: 'card' },
+  ziflow: { going: 'Updating Ziflow reviews', done: 'Ziflow reviews updated', unit: 'review stage' },
+};
+function jobLine(job) {
+  const w = JOB_WORDS[job.kind] || JOB_WORDS.apply;
+  const where = job.label && job.kind !== 'ziflow' ? ` (${job.label})` : '';
+  const count = (n) => `${n} ${w.unit}${n === 1 ? '' : 's'}`;
+  if (job.status === 'queued') {
+    return `${w.going}${where}: waiting to start.` + (job.worker_down
+      ? ' The background worker isn’t running; this starts by itself when it’s back.' : '');
+  }
+  if (job.status === 'running') return `${w.going}${where}: ${job.finished} of ${count(job.total)} done.`;
+  if (job.error) return `${w.going}${where} stopped: ${job.error}`;
+  return `${job.status === 'cancelled' ? 'Cancelled' : w.done}${where}: ${count(job.changed)} changed` +
+    (job.failed ? `, ${job.failed} failed. See History.` : '.');
+}
+let _bgTimer = null;
+const _bgFinished = new Set();
+async function loadBackgroundJobs() {
+  clearTimeout(_bgTimer);
+  let jobs;
+  try { jobs = (await api('/api/jobs', { operator_email: operatorEmail })).jobs || []; }
+  catch (e) { _bgTimer = setTimeout(loadBackgroundJobs, 10000); return; }
+  jobs = jobs.filter(j => !_watchedJobs.has(j.id));
+  const box = $('bgJobs');
+  box.innerHTML = '';
+  let going = false;
+  jobs.forEach(job => {
+    const over = ['done', 'cancelled', 'failed'].includes(job.status);
+    going = going || !over;
+    const row = alertEl(over && (job.failed || job.error) ? 'warn' : 'info', '');
+    row.classList.add('bg-job');
+    const text = document.createElement('span');
+    text.textContent = jobLine(job);
+    row.appendChild(text);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ghost';
+    if (over) {
+      btn.textContent = 'Dismiss';
+      btn.addEventListener('click', () => { markJobSeen(job.id); _watchedJobs.add(job.id); row.remove(); });
+      row.appendChild(btn);
+      if (!_bgFinished.has(job.id)) {
+        _bgFinished.add(job.id);
+        try { loadHistory(); } catch (e) {}
+      }
+    } else if (job.kind === 'apply' && job.client_ref) {
+      btn.textContent = 'Cancel';
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try { await api('/api/apply/cancel', { apply_id: job.client_ref, operator_email: operatorEmail }); } catch (e) {}
+      });
+      row.appendChild(btn);
+    }
+    box.appendChild(row);
+  });
+  if (going) _bgTimer = setTimeout(loadBackgroundJobs, 2500);
+}
+
 function setBusy(spinnerId, statusId, busy, msg) {
   $(spinnerId).classList.toggle('on', !!busy);
   const st = statusId && $(statusId);
@@ -2993,6 +3095,15 @@ async function maybeStartZiflow(g, applied) {
   }
 }
 
+// The Ziflow run the server started after an Apply.
+function followAppliedZiflow(g, data) {
+  if (data.ziflow_error) { zfBoardLine(g, `Ziflow didn't start: ${data.ziflow_error}`, true); return; }
+  if (!data.ziflow_run_id) return;
+  const ids = (data.plans || []).filter(p => p.status === 'ok' || p.status === 'partial')
+    .map(p => String(p.card_id)).filter(id => (zfByCard.get(id) || []).length);
+  trackZiflowRun(data.ziflow_run_id, g, ids);
+}
+
 function zfRunPending() {
   const pending = _zfPending;
   _zfPending = [];
@@ -3009,6 +3120,7 @@ function zfBoardLine(g, text, isError) {
 }
 
 function trackZiflowRun(runId, g, ids) {
+  _watchedJobs.add(runId);
   ids.forEach(id => { zfCard(id).activeRun = runId; });
   zfRuns.set(runId, { g, timer: null });
   paintAllZf();
@@ -3043,6 +3155,7 @@ function trackZiflowRun(runId, g, ids) {
 }
 
 function finishZiflowRun(g, run) {
+  markJobSeen(run.id);
   const k = run.counts || {};
   const moved = (k['done'] || 0) + (k['already done'] || 0);
   const failed = k['failed'] || 0;
@@ -3205,7 +3318,7 @@ function createPipeGroup(evt) {
     if (!g.applyId) return;
     g.cancelBtn.disabled = true;
     g.cancelBtn.textContent = 'Cancelling…';
-    try { await api('/api/apply/cancel', { apply_id: g.applyId }); } catch (e) { /* apply may already be done */ }
+    try { await api('/api/apply/cancel', { apply_id: g.applyId, operator_email: operatorEmail }); } catch (e) { /* apply may already be done */ }
   });
   el.querySelector('.pg-select-all').addEventListener('change', (e) => {
     g.tbody.querySelectorAll('tr.plan-row .card-pick:not(:disabled)').forEach(b => {
@@ -3459,24 +3572,14 @@ $('confirmGo').addEventListener('click', async () => {
   await applyGroup(g, cover);
 });
 
-// In-flight apply ids — beacon-cancelled if the page is refreshed/closed so
-// the server doesn't keep mutating cards nobody is watching.
-const _activeApplyIds = new Set();
-window.addEventListener('pagehide', () => {
-  _activeApplyIds.forEach(id => {
-    try {
-      navigator.sendBeacon(appUrl('/api/apply/cancel'),
-        new Blob([JSON.stringify({ apply_id: id })], { type: 'application/json' }));
-    } catch (e) {}
-  });
-});
-
 async function applyGroup(g, cover) {
   if (!g || !g.token) return;
   g.lastCover = cover || null;
-  const applyId = newBatchId();
+  // A retry after a lost reply reuses the id, so it finds the same change
+  // instead of starting a second one.
+  const applyId = g.unsettledApplyId || newBatchId();
   g.applyId = applyId;
-  _activeApplyIds.add(applyId);
+  g.unsettledApplyId = applyId;
   g.applyBtn.disabled = true;
   g.spin.classList.add('on');
   g.applyStatus.textContent = wizOperation === 'replace' ? 'Applying…' : 'Adding co-assignee…';
@@ -3486,27 +3589,37 @@ async function applyGroup(g, cover) {
   g.cancelBtn.classList.remove('hidden');
   startLogPolling();
   try {
-    const data = await api('/api/apply', {
+    // With the Ziflow plan ready, the server moves on to it by itself after
+    // the cards, so it happens even if this page is closed.
+    const zfToken = g.zfMove && zfState === 'ready' && zfPlan ? zfPlan.token : '';
+    const { job_id: jobId } = await api('/api/apply', {
       token: g.token, card_ids: groupSelectedIds(g), operator_email: operatorEmail,
-      cover, apply_id: applyId,
+      cover, apply_id: applyId, ziflow: zfToken ? { token: zfToken } : null,
     });
+    const job = await followJob(jobId, (j) => { g.applyStatus.textContent = jobLine(j) + ' You can close this page; it carries on.'; });
+    g.unsettledApplyId = null;
+    const data = job.result || {};
+    if (job.error && !data.plans) throw new Error(job.error);
+    if (job.error) data.errors = [job.error].concat(data.errors || []);
     renderGroupApply(g, data);
     if (data.cover_saved) loadCovers();
     // Move Ziflow reviewers after the board's Slipstream change, unless that
     // change failed outright (then the jobs still show the old person).
     const pipefyFailed = (data.errors || []).length && !data.cards_changed;
-    if (!data.cancelled && !pipefyFailed) maybeStartZiflow(g, data);
+    if (!data.cancelled && !pipefyFailed && !job.error) {
+      if (zfToken) followAppliedZiflow(g, data);
+      else maybeStartZiflow(g, data);
+    }
   } catch (e) {
     g.applyStatus.textContent = '';
     g.alertBox.textContent = 'Apply failed: ' + (e.message || e)
-      + ' Your selection is unchanged. Retry sends the same request (already-applied cards are skipped). ';
+      + ' Retry picks up the same change; cards already done aren\u2019t changed twice. ';
     appendRetryBtn(g.alertBox, 'Retry apply', () => applyGroup(g, g.lastCover));
     g.alertBox.classList.remove('hidden');
     g.applyBtn.disabled = false;
   } finally {
     g.spin.classList.remove('on');
     g.cancelBtn.classList.add('hidden');
-    _activeApplyIds.delete(applyId);
     g.applyId = null;
   }
 }
@@ -3751,6 +3864,7 @@ function unlockApp(email) {
   loadCovers();
   loadHistory();
   loadNotifications();
+  loadBackgroundJobs();
   $('oldUser').focus();
 }
 
@@ -4206,6 +4320,7 @@ function coverZfLine(html, isError) {
 }
 
 function trackCoverZiflow(runId, who) {
+  _watchedJobs.add(runId);
   coverZfLine(`Ziflow: taking ${escapeHtml(who)} off the review stages this tool added them to\u2026`);
   const poll = async () => {
     let run = null;
@@ -4215,6 +4330,7 @@ function trackCoverZiflow(runId, who) {
       setTimeout(poll, 2000);
       return;
     }
+    markJobSeen(runId);
     const k = run.counts || {};
     const off = (k['done'] || 0) + (k['already done'] || 0);
     const kept = run.items.filter(i => i.result === 'skipped');
@@ -4394,9 +4510,12 @@ $('coverRemoveBtn').addEventListener('click', async () => {
   $('coverSpin').classList.add('on');
   $('coverStatus').textContent = 'Removing\u2026 one card at a time.';
   try {
-    const data = await api('/api/covers/remove', {
+    const { job_id: jobId } = await api('/api/covers/remove', {
       batch_id: _coverBatch.batch_id, card_ids: ids, operator_email: operatorEmail,
     });
+    const job = await followJob(jobId, (j) => { $('coverStatus').textContent = jobLine(j) + ' You can close this page; it carries on.'; });
+    if (job.error) throw new Error(job.error);
+    const data = job.result || {};
     const byId = new Map((data.results || []).map(r => [String(r.card_id), r]));
     $('coverTbody').querySelectorAll('tr').forEach(tr => {
       const res = byId.get(tr.dataset.cardId);
@@ -4473,7 +4592,7 @@ def report_health_check_restart(marker: str = HEALTH_RESTART_MARKER) -> bool:
 GUNICORN_WORKER_BOOT_ERROR = 3
 
 
-def create_app(config_path: str = "config.ini") -> Flask:
+def create_app(config_path: str = "config.ini", *, role: str = "web") -> Flask:
     """Build the app. A settings problem (bad SWAP_PIPES, no Pipefy token...)
     stops the process with exit code 3.
 
@@ -4483,9 +4602,12 @@ def create_app(config_path: str = "config.ini") -> Flask:
     and filled 2 GB of disk in four days. Code 3 tells gunicorn the worker
     can't boot, so gunicorn stops and systemd retries on its slower,
     backed-off schedule instead.
+
+    ``role="worker"`` builds the same app for the background worker
+    (worker.py), which uses its job handlers and never serves a page.
     """
     try:
-        return _build_app(config_path)
+        return _build_app(config_path, role)
     except SystemExit as exc:
         if exc.code in (None, 0):
             raise
@@ -4495,7 +4617,7 @@ def create_app(config_path: str = "config.ini") -> Flask:
         raise SystemExit(GUNICORN_WORKER_BOOT_ERROR) from None
 
 
-def _build_app(config_path: str) -> Flask:
+def _build_app(config_path: str, role: str = "web") -> Flask:
     app = Flask(__name__)
     started_at = time.time()
     cfg = load_config(config_path)
@@ -4595,14 +4717,24 @@ def _build_app(config_path: str) -> Flask:
             service_account_json=cfg.audit_service_account_json,
         )
         shared_store = "sheet" if audit_sheet_sink is not None else ""
+    database = audit_sheet_sink.db if shared_store == "database" else None
+    if role == "worker" and database is None:
+        # The web app queues in the shared database (or runs its own jobs).
+        raise SystemExit("The background worker needs the shared database, and it can't be reached.")
+    job_store, run_jobs_here = _build_job_store(database, url_prefix)
+    if role == "worker" and run_jobs_here:
+        raise SystemExit("The background worker couldn't set up the jobs tables in the shared database.")
+    zf_runs = ziflow_runs.ZiflowRuns(job_store)
     activity(
-        "App started%s: boards %s; shared history %s; Papertrail %s",
+        "%s started%s: boards %s; shared history %s; Papertrail %s",
+        "Background worker" if role == "worker" else "App",
         f" ({env_label})" if env_label else "",
         ", ".join(p["name"] for p in KNOWN_PIPES),
         {"database": "in the database", "sheet": "in the Google Sheet"}.get(shared_store, "not configured"),
         "on" if papertrail_on else "off",
     )
-    report_health_check_restart()
+    if role == "web":
+        report_health_check_restart()
     client = PipefyClient(cfg.pipefy_api_url, cfg.pipefy_api_token)
     # Ziflow: move reviewers on open proofs with a replace, when a token is set.
     ziflow_enabled = bool(cfg.ziflow_token)
@@ -4611,6 +4743,12 @@ def _build_app(config_path: str) -> Flask:
     except ValueError:
         ZIFLOW_PAUSE_SECONDS = 1.0
     audit_store = AuditStore()
+
+    def _save_preview(entry: Dict[str, Any]) -> str:
+        """Keep a board's scan for the Apply; returns its token."""
+        return job_store.put_plan(
+            "pipefy", {**entry, "plans": [card_plan_to_dict(p) for p in entry["plans"]]},
+            ttl_seconds=_PREVIEW_TTL_SECONDS)
 
     @app.before_request
     def _require_session():
@@ -4805,6 +4943,15 @@ def _build_app(config_path: str) -> Flask:
         is_developer = viewer_domain == "dydx.digital"
         records, _source = _load_history({"days": "30"})
         notifications: List[Dict[str, Any]] = []
+        # Changes of yours that finished after you closed the page.
+        unseen = [j for j in job_store.active_for(viewer) if j["status"] in FINISHED] if viewer else []
+        unseen_ids = {j["id"] for j in unseen}
+        for job in unseen:
+            if (job["result"] or {}).get("error"):
+                notifications.append({
+                    "id": f"job:{job['id']}", "ts": job["finished_at"], "kind": "change", "severity": "warning",
+                    "title": "A background change stopped", "message": job["result"]["error"], "by": "",
+                })
         for change in group_changes(records):
             domains = _email_domains_in_text(
                 change.get("operator_email"), change.get("old_user"), change.get("new_user")
@@ -4814,8 +4961,10 @@ def _build_app(config_path: str) -> Flask:
             failed = change["failed_count"]
             # Your own changes that fully worked are noise in the bell (you
             # already know about them; History has them). Keep your own
-            # failures, and everything other people did.
+            # failures, ones that finished while you were away, and
+            # everything other people did.
             if (viewer and normalize_email(change.get("operator_email")) == viewer and not failed
+                    and change.get("run_id") not in unseen_ids
                     and not str(change.get("mode") or "").startswith("ziflow")):
                 continue
             notifications.append({
@@ -5040,10 +5189,7 @@ def _build_app(config_path: str) -> Flask:
             "field_level_changes": field_level_changes,
         }
 
-        token = secrets.token_urlsafe(16)
-        _gc_preview_store()
-        _PREVIEW_STORE[token] = {
-            "created_at": time.time(),
+        token = _save_preview({
             "plans": plans,
             "throttle_ms": int(body.get("throttle_ms", 250)),
             "summary": summary,
@@ -5056,7 +5202,7 @@ def _build_app(config_path: str) -> Flask:
             "new_user_name": new_u.name or "",
             "new_user_email": new_u.email or "",
             "operation": operation,
-        }
+        })
 
         yield {"type": "summary", **summary}
         yield {"type": "done", "token": token, "operation": operation}
@@ -5528,11 +5674,11 @@ def _build_app(config_path: str) -> Flask:
                                        unreadable=unreadable)
             plan = plan_reviewer_swap(proofs, old_email, new_email, card_boards=boards,
                                       ticked_boards={str(x) for x in pipe_ids}, unreadable_cards=unreadable)
-            token = ziflow_runs.store_plan(
+            token = zf_runs.store_plan(
                 plan, card_boards=boards, board_names={p["id"]: p["name"] for p in KNOWN_PIPES},
                 old_label=_user_label(old_u), new_label=_user_label(new_u),
             )
-            return {"type": "ziflow_plan", **ziflow_runs.plan_view(token)}
+            return {"type": "ziflow_plan", **zf_runs.plan_view(token)}
         except Exception as exc:  # noqa: BLE001 - never break the scan
             log.warning("Ziflow plan failed: %s", exc)
             return {"type": "ziflow_error", "message": f"Couldn't check Ziflow reviews: {exc}"}
@@ -5565,11 +5711,11 @@ def _build_app(config_path: str) -> Flask:
                 boards = {str(k): str(v) for k, v in (card_pipes or {}).items()}
                 plan = plan_reviewer_add(by_anchor, new_email, card_anchors=card_people, card_boards=boards,
                                          ticked_boards={str(x) for x in pipe_ids})
-            token = ziflow_runs.store_plan(
+            token = zf_runs.store_plan(
                 plan, card_boards=boards, board_names={p["id"]: p["name"] for p in KNOWN_PIPES},
                 old_label=old_label, new_label=_user_label(new_u),
             )
-            return {"type": "ziflow_plan", **ziflow_runs.plan_view(token)}
+            return {"type": "ziflow_plan", **zf_runs.plan_view(token)}
         except Exception as exc:  # noqa: BLE001 - never break the scan
             log.warning("Ziflow add plan failed: %s", exc)
             return {"type": "ziflow_error", "message": f"Couldn't check Ziflow reviews: {exc}"}
@@ -5608,11 +5754,8 @@ def _build_app(config_path: str) -> Flask:
         kind = run.get("kind") or "swap"
         pipe_id, board = run["pipe_id"], run["board"]
         if not pipe_id:  # an undo run spans boards
-            try:
-                pipe_id = ziflow_runs.board_of(run["token"], change)
-                board = ziflow_runs.board_name(run["token"], pipe_id)
-            except KeyError:
-                pipe_id, board = "", ""
+            pipe_id = run["boards"].get(str(change.card_id), "")
+            board = run["board_names"].get(pipe_id, "")
         card_url = f"https://app.pipefy.com/open-cards/{change.card_id}" if change.card_id else ""
         rec = {c: "" for c in AUDIT_COLUMNS}
         rec.update({
@@ -5656,6 +5799,10 @@ def _build_app(config_path: str) -> Flask:
                  f": {res.get('detail')}" if failed or res["result"] == "skipped" else "",
                  card_id=change.card_id or None, level=logging.ERROR if failed else logging.INFO)
 
+    def _run_ziflow_job(job: Dict[str, Any], ctl: JobControl) -> Dict[str, Any]:
+        return zf_runs.run_job(job, ctl, client_factory=lambda: build_ziflow_client(cfg),
+                               on_item=_record_ziflow_item, pause=ZIFLOW_PAUSE_SECONDS)
+
     def _ziflow_operator(body) -> str:
         return normalize_email(session.get("operator_email") or body.get("operator_email"))
 
@@ -5677,10 +5824,8 @@ def _build_app(config_path: str) -> Flask:
             return jsonify({"run_id": None, "message": "No cards were changed, so no Ziflow reviews move."})
         try:
             cover_batch = str(body.get("cover_batch") or "").strip()
-            run_id = ziflow_runs.start_run(
+            run_id = zf_runs.start_run(
                 token, pipe_id, card_ids=card_ids, operator_email=operator_email,
-                client_factory=lambda: build_ziflow_client(cfg),
-                on_item=_record_ziflow_item, pause=ZIFLOW_PAUSE_SECONDS,
                 meta={"cover_batch": cover_batch} if cover_batch else None,
             )
         except KeyError as exc:
@@ -5689,11 +5834,11 @@ def _build_app(config_path: str) -> Flask:
             return jsonify({"run_id": None, "message": "No Ziflow reviews to move on this board."})
         activity("Ziflow run %s started by %s in %s", run_id, operator_email,
                  next((p["name"] for p in KNOWN_PIPES if p["id"] == pipe_id), pipe_id))
-        return jsonify({"run_id": run_id, **(ziflow_runs.run_status(run_id) or {})})
+        return jsonify({"run_id": run_id, **(zf_runs.run_status(run_id) or {})})
 
     @app.route("/api/ziflow/runs/<run_id>", methods=["GET", "POST"])
     def api_ziflow_run(run_id):
-        status = ziflow_runs.run_status(run_id)
+        status = zf_runs.run_status(run_id)
         if status is None:
             return jsonify({"error": "That Ziflow run is no longer available."}), 404
         return jsonify(status)
@@ -5705,18 +5850,14 @@ def _build_app(config_path: str) -> Flask:
         if not is_allowed_email(operator_email):
             return jsonify({"error": "A valid company email is required before applying changes."}), 403
         try:
-            run_id = ziflow_runs.retry_failed(
-                str(body.get("run_id") or ""), operator_email=operator_email,
-                client_factory=lambda: build_ziflow_client(cfg),
-                on_item=_record_ziflow_item, pause=ZIFLOW_PAUSE_SECONDS,
-            )
+            run_id = zf_runs.retry_failed(str(body.get("run_id") or ""), operator_email=operator_email)
         except KeyError as exc:
             return jsonify({"error": str(exc.args[0] if exc.args else exc)}), 404
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 409
         if run_id is None:
             return jsonify({"run_id": None, "message": "Nothing failed, so there's nothing to retry."})
-        return jsonify({"run_id": run_id, **(ziflow_runs.run_status(run_id) or {})})
+        return jsonify({"run_id": run_id, **(zf_runs.run_status(run_id) or {})})
 
     # ---------- client-match assign mode ----------
 
@@ -5916,10 +6057,7 @@ def _build_app(config_path: str) -> Flask:
                     }
                     token = None
                     if plans:
-                        token = secrets.token_urlsafe(16)
-                        _gc_preview_store()
-                        _PREVIEW_STORE[token] = {
-                            "created_at": time.time(),
+                        token = _save_preview({
                             "plans": plans,
                             "throttle_ms": int(throttle_ms or 250),
                             "summary": summary,
@@ -5932,7 +6070,7 @@ def _build_app(config_path: str) -> Flask:
                             "new_user_name": user.name or "",
                             "new_user_email": user.email or "",
                             "operation": "add",
-                        }
+                        })
                     yield json.dumps({"type": "summary", "pipe_id": pid, **summary}) + "\n"
                     yield json.dumps({
                         "type": "pipe_done", "pipe_id": pid, "token": token,
@@ -5979,94 +6117,101 @@ def _build_app(config_path: str) -> Flask:
                 "allowed_domains": sorted(ALLOWED_EMAIL_DOMAINS),
             }), 403
 
-        token = body.get("token")
-        entry = _PREVIEW_STORE.get(token) if token else None
-        if not entry:
-            return jsonify({"error": "Preview expired or token unknown. Run Test run again."}), 400
+        token = str(body.get("token") or "")
+        apply_id = str(body.get("apply_id") or "").strip()[:64]
+        # The same Apply sent twice (its reply was lost, then Retry) follows
+        # the job already added instead of failing or running again.
+        existing = job_store.by_ref(apply_id, operator_email)
+        if existing:
+            return jsonify({"job_id": existing["id"]})
 
-        all_plans = entry["plans"]
-        throttle_ms = entry["throttle_ms"]
-        summary = entry["summary"]
-        pipe_id = entry.get("pipe_id", "")
-        pipe_name = entry.get("pipe_name", "")
-        old_user = entry.get("old_user", "")
-        new_user = entry.get("new_user", "")
-        operation = entry.get("operation", "replace")
-        run_id = secrets.token_hex(6)  # groups this Apply's audit rows in History
-
-        # Optional per-card selection: apply only the ticked cards and keep the
-        # rest in the preview store for a later batch.
+        # Take the ticked cards out of the saved scan and give them to the
+        # job, so no other Apply can pick them up. The rest stay for later.
         raw_ids = body.get("card_ids")
-        if isinstance(raw_ids, list) and raw_ids:
-            wanted = {str(x) for x in raw_ids}
-            selected = [p for p in all_plans if str(p.card_id) in wanted]
-            remaining = [p for p in all_plans if str(p.card_id) not in wanted]
-        else:
-            selected = list(all_plans)
-            remaining = []
+        wanted = {str(x) for x in raw_ids} if isinstance(raw_ids, list) and raw_ids else None
+        taken: Dict[str, Any] = {}
 
-        errors: List[str] = []
-        cards_changed = 0
-        out_plans: List[Dict[str, Any]] = []
+        def _take(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            plans = entry.pop("plans")
+            taken["entry"] = entry
+            taken["selected"] = [p for p in plans if wanted is None or p["card_id"] in wanted]
+            rest = [p for p in plans if wanted is not None and p["card_id"] not in wanted]
+            return {**entry, "plans": rest} if rest else None
+
+        job_store.update_plan(token, _take, extend_seconds=_PREVIEW_TTL_SECONDS)
+        if not taken:
+            return jsonify({"error": "Preview expired or token unknown. Run Test run again."}), 400
+        entry, selected = taken["entry"], taken["selected"]
         # Opt-in cover memory: when adding a co-assignee the operator can ask
         # us to remember exactly which cards/fields were touched so the add
-        # can be undone later (see /api/covers/*). Collected per successful
-        # action, written once after the loop — always best-effort.
-        cover_req = body.get("cover") if isinstance(body.get("cover"), dict) else None
-        save_cover = bool(
-            cover_req and cover_req.get("save") and operation == "add" and cover_store is not None
-        )
-        cover_rows: List[Dict[str, Any]] = []
-        apply_id = str(body.get("apply_id") or "").strip()
-        cancelled = False
-        processed = 0
-        failed_cards = 0
+        # can be undone later (see /api/covers/*).
+        cover = body.get("cover") if isinstance(body.get("cover"), dict) else None
+        if not (cover and cover.get("save") and entry.get("operation") == "add" and cover_store is not None):
+            cover = None
+        else:
+            cover = {**cover, "batch_id": str(cover.get("batch_id") or "").strip() or secrets.token_urlsafe(8)}
+        zf = body.get("ziflow") if isinstance(body.get("ziflow"), dict) else {}
+        try:
+            job_id = job_store.enqueue(
+                "apply",
+                {"token": token, "entry": entry, "plans": selected, "cover": cover,
+                 "ziflow_token": str(zf.get("token") or "") if ziflow_enabled else ""},
+                operator_email=operator_email, total=len(selected), client_ref=apply_id, plan_token=token,
+                label=entry.get("pipe_name") or entry.get("pipe_id") or "")
+        except Exception:
+            _give_back(token, entry, selected)
+            raise
+        return jsonify({"job_id": job_id})
+
+    def _give_back(token: str, entry: Dict[str, Any], plans: List[Dict[str, Any]]) -> None:
+        """Return cards an Apply didn't get to, so they can be applied later."""
+        if plans:
+            job_store.update_plan(token, lambda cur: {**entry, "plans": plans + (cur.get("plans") or [])},
+                                  extend_seconds=_PREVIEW_TTL_SECONDS, revive=True)
+
+    def _run_apply_job(job: Dict[str, Any], ctl: JobControl) -> Dict[str, Any]:
+        """The worker's side of an Apply: one card at a time. Cards with a
+        saved result are skipped, so a restarted job carries on."""
+        params, run_id, operator_email = job["params"], job["id"], job["operator_email"]
+        entry, selected, cover_req = params["entry"], params["plans"], params.get("cover")
+        pipe_id, pipe_name = entry.get("pipe_id", ""), entry.get("pipe_name", "")
+        old_user, new_user = entry.get("old_user", ""), entry.get("new_user", "")
+        operation = entry.get("operation", "replace")
         change_words = describe_change(operation, old_user, new_user)
-        apply_started = time.time()
-        activity(
-            "Apply started by %s: %s on %d card(s) in %s (run %s)",
-            operator_email, change_words, len(selected), pipe_name or pipe_id, run_id,
-        )
-        for plan in selected:
-            if apply_id:
-                with _APPLY_CANCEL_LOCK:
-                    cancelled = apply_id in _APPLY_CANCEL
-                if cancelled:
-                    log.info("apply %s cancelled after %d card(s)", apply_id, processed)
-                    break
-            processed += 1
-            results = execute_plan(client, plan, throttle_ms=throttle_ms)
-            any_ok = False
-            any_err = False
-            err_msgs: List[str] = []
-            for action, err in results:
-                if err:
-                    any_err = True
-                    errors.append(f"{plan.card_url or plan.card_id}: {err}")
-                    err_msgs.append(str(err))
-                else:
-                    any_ok = True
-                    if save_cover:
-                        cover_rows.append({
-                            "pipe_id": pipe_id,
-                            "pipe_name": pipe_name,
-                            "card_id": plan.card_id,
-                            "card_url": plan.card_url,
-                            "title": plan.title,
-                            "client": getattr(plan, "client", "") or "",
-                            "product": getattr(plan, "product", "") or "",
-                            "scope": action.scope,
-                            "field_id": action.field_id or "",
-                            "field_label": action.field_label or "",
-                        })
-            status = "ok" if any_ok and not any_err else ("partial" if any_ok else "error")
+        started = time.time()
+        if ctl.done:
+            activity("Apply by %s picked up again after a restart: %d of %d card(s) already done (run %s)",
+                     operator_email, len(ctl.done), len(selected), run_id)
+        else:
+            activity("Apply started by %s: %s on %d card(s) in %s (run %s)",
+                     operator_email, change_words, len(selected), pipe_name or pipe_id, run_id)
+
+        # Pipefy sets the whole assignee list, worked out at the scan. After a
+        # long outage that list may be out of date, so stop instead of
+        # overwriting newer changes.
+        too_old = time.time() - job["created_at"] > _PREVIEW_TTL_SECONDS and any(
+            p["card_id"] not in ctl.done for p in selected)
+        cancelled = False
+        for raw in selected:
+            if too_old:
+                break
+            if raw["card_id"] in ctl.done:
+                continue
+            cancelled = ctl.cancelled()
+            if cancelled:
+                break
+            plan = card_plan_from_dict(raw)
+            results = execute_plan(client, plan, throttle_ms=entry.get("throttle_ms", 250))
+            err_msgs = [str(err) for _, err in results if err]
+            any_ok = any(not err for _, err in results)
+            status = "ok" if any_ok and not err_msgs else ("partial" if any_ok else "error")
             d = _plan_to_dict(plan)
             d["status"] = status
-            out_plans.append(d)
-            if any_ok:
-                cards_changed += 1
-            if status != "ok":
-                failed_cards += 1
+            cover_rows = [{
+                "pipe_id": pipe_id, "pipe_name": pipe_name, "card_id": plan.card_id, "card_url": plan.card_url,
+                "title": plan.title, "client": plan.client or "", "product": plan.product or "",
+                "scope": action.scope, "field_id": action.field_id or "", "field_label": action.field_label or "",
+            } for action, err in results if not err] if cover_req else []
             roles = _action_roles(d)
             if status == "ok":
                 activity("%s: %s (%s) done (run %s)", plan.title or "Card", change_words, roles, run_id,
@@ -6075,7 +6220,7 @@ def _build_app(config_path: str) -> Flask:
                 activity("%s: %s (%s) %s: %s (run %s)", plan.title or "Card", change_words, roles,
                          "partly failed" if status == "partial" else "failed", "; ".join(err_msgs), run_id,
                          card_id=plan.card_id, level=logging.ERROR)
-            # Audit every applied card (local store + optional Google Sheet).
+            # Audit every applied card (local store + shared history).
             try:
                 record_swap(
                     store=audit_store,
@@ -6095,33 +6240,35 @@ def _build_app(config_path: str) -> Flask:
                 )
             except Exception:  # noqa: BLE001 - audit must never block apply
                 log.exception("audit logging failed for card %s", plan.card_id)
+            ctl.add_item(plan.card_id, status, {"plan": d, "errors": err_msgs, "cover_rows": cover_rows})
 
-        # Cards skipped because of a mid-run cancel go back to "planned".
-        if cancelled:
-            remaining = selected[processed:] + remaining
-        took = time.time() - apply_started
-        if cancelled:
+        done = [ctl.done[p["card_id"]] for p in selected if p["card_id"] in ctl.done]
+        left = [p for p in selected if p["card_id"] not in ctl.done]
+        changed = [i for i in done if i["result"] in ("ok", "partial")]
+        failed_cards = sum(1 for i in done if i["result"] != "ok")
+        errors = [f"{i['plan']['card_url'] or i['key']}: {m}" for i in done for m in i["errors"]]
+        saved = dict(job.get("result") or {})  # one-off steps an earlier try already did
+
+        took = time.time() - started
+        if too_old:
+            activity("Apply by %s stopped: it waited too long to start, so the scan is out of date. "
+                     "%d of %d card(s) done (run %s)", operator_email, len(done), len(selected), run_id,
+                     level=logging.WARNING)
+        elif cancelled:
             activity("Apply cancelled by %s after %d of %d card(s): %d changed, %d failed, %.0fs (run %s)",
-                     operator_email, processed, len(selected), cards_changed, failed_cards, took, run_id)
+                     operator_email, len(done), len(selected), len(changed), failed_cards, took, run_id)
         else:
             activity("Apply finished by %s in %s: %d changed, %d failed, %.0fs (run %s)",
-                     operator_email, pipe_name or pipe_id, cards_changed, failed_cards, took, run_id,
+                     operator_email, pipe_name or pipe_id, len(changed), failed_cards, took, run_id,
                      level=logging.WARNING if failed_cards else logging.INFO)
 
-        # Surface the untouched cards as still-planned so the UI can keep them
-        # selectable for a follow-up Apply.
-        for plan in remaining:
-            d = _plan_to_dict(plan)
-            d["status"] = "planned"
-            out_plans.append(d)
-
-        cover_saved = 0
-        if cover_rows and cover_req is not None and cover_store is not None:
+        cover_rows = [r for i in done for r in i["cover_rows"]]
+        if cover_rows and cover_req and "cover_saved" not in saved:
+            cover_saved = 0
             try:
-                batch_id = str(cover_req.get("batch_id") or "").strip() or secrets.token_urlsafe(8)
                 cover_saved = cover_store.record(
                     {
-                        "batch_id": batch_id,
+                        "batch_id": cover_req["batch_id"],
                         "name": str(cover_req.get("name") or "").strip()
                         or f"{entry.get('new_user_name') or new_user} covering {old_user}",
                         "leaver": old_user,
@@ -6142,42 +6289,105 @@ def _build_app(config_path: str) -> Flask:
                          run_id)
             except Exception:  # noqa: BLE001 - cover memory must never block apply
                 log.exception("cover store write failed (apply succeeded)")
+            saved["cover_saved"] = cover_saved
+            ctl.save_result({"cover_saved": cover_saved})
 
-        if apply_id:
-            with _APPLY_CANCEL_LOCK:
-                _APPLY_CANCEL.discard(apply_id)
+        # Ziflow follows on its own, so it happens even if the page is closed.
+        if params.get("ziflow_token") and changed and not cancelled and "ziflow_run_id" not in saved:
+            try:
+                zf_run_id = zf_runs.start_run(
+                    params["ziflow_token"], pipe_id, card_ids={i["key"] for i in changed},
+                    operator_email=operator_email,
+                    meta={"cover_batch": cover_req["batch_id"]} if cover_req and saved.get("cover_saved") else None)
+                saved["ziflow_run_id"] = zf_run_id
+                ctl.save_result({"ziflow_run_id": zf_run_id})
+                if zf_run_id:
+                    activity("Ziflow run %s started by %s in %s", zf_run_id, operator_email, pipe_name or pipe_id)
+            except Exception as exc:  # noqa: BLE001 - Pipefy is already updated
+                log.warning("Ziflow didn't start after apply %s: %s", run_id, exc)
+                saved["ziflow_error"] = str(exc.args[0] if exc.args else exc)
 
-        if remaining:
-            entry["plans"] = remaining
-            entry["created_at"] = time.time()
-        elif token:
-            _PREVIEW_STORE.pop(token, None)
-        _gc_preview_store()
-
-        return jsonify({
-            **summary,
-            "cards_changed": cards_changed,
+        # Cards left by a cancel go back to "planned" for a later Apply.
+        if cancelled:
+            _give_back(params["token"], entry, left)
+        remaining = (job_store.get_plan(params["token"]) or {}).get("plans") or []
+        out = [i["plan"] for i in done]
+        for raw in (left if too_old else []) + remaining:
+            out.append({**_plan_to_dict(card_plan_from_dict(raw)), "status": "planned"})
+        result = {
+            **(entry.get("summary") or {}), **saved,
+            "cards_changed": len(changed),
+            "cards_failed": failed_cards,
             "errors": errors,
-            "plans": out_plans,
+            "plans": out,
             "remaining": len(remaining),
             "operation": operation,
-            "cover_saved": cover_saved,
+            "cover_saved": saved.get("cover_saved", 0),
             "cancelled": cancelled,
-        })
+        }
+        if too_old:
+            result["error"] = (f"This change waited too long, so its scan is out of date. {len(left)} card(s) "
+                               "weren't changed. Find the jobs again to finish them.")
+        return result
 
     @app.post("/api/apply/cancel")
     def api_apply_cancel():
-        """Flag an in-flight apply to stop after the card it's currently on.
-        Safe to call for unknown/finished ids — the flag is simply discarded
-        when the apply loop ends."""
+        """Stop an apply after the card it's currently on. The page's own
+        ``apply_id`` works even before the page knows the job's id."""
         body = request.get_json(force=True, silent=True) or {}
-        apply_id = str(body.get("apply_id") or "").strip()
+        apply_id = str(body.get("apply_id") or "").strip()[:64]
         if not apply_id:
             return jsonify({"error": "apply_id is required."}), 400
-        with _APPLY_CANCEL_LOCK:
-            _APPLY_CANCEL.add(apply_id)
+        job_store.cancel_by_ref(apply_id, _job_operator(body))
         log.info("apply %s: cancel requested", apply_id)
         return jsonify({"ok": True})
+
+    # ---------- background jobs ----------
+
+    def _job_operator(body: Dict[str, Any]) -> str:
+        return normalize_email(session.get("operator_email") or body.get("operator_email"))
+
+    def _job_view(job: Dict[str, Any], *, full: bool) -> Dict[str, Any]:
+        finished = job["status"] in FINISHED
+        out = {k: job[k] for k in ("id", "kind", "status", "label", "total", "client_ref", "created_at", "finished_at")}
+        out["finished"] = job_store.count_items(job["id"])
+        result = job["result"] or {}
+        if job["status"] == JOB_QUEUED and time.time() - job["created_at"] > 30:
+            age = job_store.worker_age_seconds()
+            out["worker_down"] = age is None or age > 90
+        if finished:
+            if job["kind"] == "ziflow":
+                counts = result.get("counts") or {}
+                out["changed"] = counts.get("done", 0) + counts.get("already done", 0)
+                out["failed"] = counts.get("failed", 0)
+            elif job["kind"] == "undo":
+                out["changed"], out["failed"] = result.get("removed", 0), result.get("failed", 0)
+            else:
+                out["changed"], out["failed"] = result.get("cards_changed", 0), result.get("cards_failed", 0)
+            out["error"] = result.get("error", "")
+            if full:
+                out["result"] = result
+        return out
+
+    @app.post("/api/jobs")
+    def api_jobs():
+        """The viewer's changes still running, and finished ones they
+        haven't seen (they closed the page before the end)."""
+        me = _job_operator(request.get_json(force=True, silent=True) or {})
+        return jsonify({"jobs": [_job_view(j, full=False) for j in job_store.active_for(me)] if me else []})
+
+    @app.post("/api/jobs/<job_id>")
+    def api_job(job_id):
+        me = _job_operator(request.get_json(force=True, silent=True) or {})
+        job = job_store.get(job_id)
+        if job is None or job["operator_email"] != me:
+            return jsonify({"error": "That change isn't available."}), 404
+        return jsonify(_job_view(job, full=True))
+
+    @app.post("/api/jobs/<job_id>/seen")
+    def api_job_seen(job_id):
+        me = _job_operator(request.get_json(force=True, silent=True) or {})
+        return jsonify({"ok": job_store.mark_seen(job_id, me)})
 
     # ---------- cover batches (undo a co-assignee add) ----------
 
@@ -6218,7 +6428,6 @@ def _build_app(config_path: str) -> Flask:
         if cover_store is None:
             return jsonify({"error": "Cover storage is not configured."}), 400
         body = request.get_json(force=True, silent=True) or {}
-        run_id = secrets.token_hex(6)  # groups this undo in History
         operator_email = normalize_email(
             session.get("operator_email") or body.get("operator_email")
         )
@@ -6256,6 +6465,19 @@ def _build_app(config_path: str) -> Flask:
         if not rows:
             return jsonify({"error": "No matching active cards in this cover."}), 400
 
+        n_cards = len({str(r.get("card_id")) for r in rows if (r.get("scope") or "") != "ziflow"})
+        job_id = job_store.enqueue(
+            "undo", {"batch": batch, "rows": rows, "throttle_ms": throttle_ms},
+            operator_email=operator_email, total=n_cards, label=batch.get("name") or user_label)
+        return jsonify({"job_id": job_id})
+
+    def _run_undo_job(job: Dict[str, Any], ctl: JobControl) -> Dict[str, Any]:
+        """The worker's side of an undo. See ``api_cover_remove``."""
+        params, run_id, operator_email = job["params"], job["id"], job["operator_email"]
+        batch, rows, throttle_ms = params["batch"], params["rows"], params["throttle_ms"]
+        batch_id, user_id = batch["batch_id"], str(batch.get("cover_user_id") or "")
+        user_label = f"{batch.get('cover_user_name') or ''} <{batch.get('cover_user_email') or ''}>".strip()
+
         # Ziflow stages saved with the change are undone in Ziflow, not Pipefy.
         zf_rows = [r for r in rows if (r.get("scope") or "") == "ziflow"]
         rows = [r for r in rows if (r.get("scope") or "") != "ziflow"]
@@ -6266,15 +6488,18 @@ def _build_app(config_path: str) -> Flask:
         for r in rows:
             by_card.setdefault(str(r.get("card_id")), []).append(r)
 
-        results: List[Dict[str, Any]] = []
-        errors: List[str] = []
-        removed = 0
-        skipped = 0
-        done_ids: set = set()
+        def _done(card_id: str, res: Dict[str, Any], errs: List[str]) -> None:
+            ctl.add_item(card_id, res["status"], {"res": res, "errors": errs})
+
         undo_name = batch.get("name") or user_label
-        activity("Undo started by %s: remove %s from %d card(s) of \"%s\" (run %s)",
-                 operator_email, _person_label(user_label, fallback="someone"), len(by_card), undo_name, run_id)
+        activity("Undo %s by %s: remove %s from %d card(s) of \"%s\" (run %s)",
+                 "picked up again after a restart" if ctl.done else "started", operator_email,
+                 _person_label(user_label, fallback="someone"), len(by_card), undo_name, run_id)
         for card_id, card_rows in by_card.items():
+            if card_id in ctl.done:
+                continue
+            if ctl.cancelled():
+                break
             field_ids = {r["field_id"] for r in card_rows if r.get("field_id")}
             include_card_level = any((r.get("scope") or "") == "card" for r in card_rows)
             base = {
@@ -6286,14 +6511,12 @@ def _build_app(config_path: str) -> Flask:
             try:
                 card = fetch_card(client, card_id)
             except Exception as exc:  # noqa: BLE001 - network/API
-                errors.append(f"{base['card_url'] or card_id}: {exc}")
-                results.append({**base, "status": "error", "detail": str(exc)})
+                _done(card_id, {**base, "status": "error", "detail": str(exc)},
+                      [f"{base['card_url'] or card_id}: {exc}"])
                 continue
             if card is None:
                 # Card deleted — nothing left to undo; clear the record.
-                done_ids.add(card_id)
-                skipped += 1
-                results.append({**base, "status": "gone", "detail": "Card no longer exists."})
+                _done(card_id, {**base, "status": "gone", "detail": "Card no longer exists."}, [])
                 continue
             plan = plan_remove_card(
                 card,
@@ -6303,23 +6526,14 @@ def _build_app(config_path: str) -> Flask:
                 id_names={user_id: batch.get("cover_user_name") or ""},
             )
             if not plan.actions:
-                done_ids.add(card_id)
-                skipped += 1
-                results.append({**base, "status": "already_removed",
-                                "detail": "User no longer on the recorded fields."})
+                _done(card_id, {**base, "status": "already_removed",
+                                "detail": "User no longer on the recorded fields."}, [])
                 continue
             exec_results = execute_plan(client, plan, throttle_ms=throttle_ms)
             err_msgs = [str(err) for _, err in exec_results if err]
             any_ok = any(err is None for _, err in exec_results)
             status = "ok" if any_ok and not err_msgs else ("partial" if any_ok else "error")
-            if any_ok and not err_msgs:
-                done_ids.add(card_id)
-                removed += 1
-            else:
-                errors.extend(f"{base['card_url'] or card_id}: {m}" for m in err_msgs)
             d = _plan_to_dict(plan)
-            results.append({**base, "status": status, "detail": "; ".join(err_msgs),
-                            "actions": d["actions"]})
             if status == "ok":
                 activity("%s: removed %s (%s), undo of \"%s\" (run %s)", base["title"] or "Card",
                          _person_label(user_label, fallback="someone"), _action_roles(d), undo_name, run_id,
@@ -6347,12 +6561,21 @@ def _build_app(config_path: str) -> Flask:
                 )
             except Exception:  # noqa: BLE001 - audit must never block
                 log.exception("audit logging failed for cover removal %s", card_id)
+            _done(card_id, {**base, "status": status, "detail": "; ".join(err_msgs), "actions": d["actions"]},
+                  [f"{base['card_url'] or card_id}: {m}" for m in err_msgs])
 
+        items = [ctl.done[c] for c in by_card if c in ctl.done]
+        results = [i["res"] for i in items]
+        errors = [e for i in items for e in i["errors"]]
+        removed = sum(1 for i in items if i["result"] == "ok")
+        skipped = sum(1 for i in items if i["result"] in ("gone", "already_removed"))
+        done_ids = {i["key"] for i in items if i["result"] in ("ok", "gone", "already_removed")}
         activity("Undo finished by %s for \"%s\": %d removed, %d already gone, %d failed (run %s)",
                  operator_email, undo_name, removed, skipped, len(by_card) - removed - skipped, run_id,
                  level=logging.WARNING if len(by_card) - removed - skipped else logging.INFO)
-        zf_run_id, zf_total, zf_message = None, 0, ""
-        if zf_rows:
+        saved = job.get("result") or {}  # an earlier try may have started Ziflow already
+        zf_run_id, zf_total, zf_message = saved.get("ziflow_run_id"), saved.get("ziflow_total", 0), ""
+        if zf_rows and not zf_run_id:
             zf_email = str(batch.get("cover_user_email") or "").strip()
             if not ziflow_enabled:
                 zf_message = "Ziflow isn't set up on this server, so their Ziflow reviews weren't changed."
@@ -6367,21 +6590,19 @@ def _build_app(config_path: str) -> Flask:
                         "stage_name": str(r.get("field_label") or "").replace("Ziflow: ", "", 1),
                         "card_id": r.get("card_id") or "",
                     } for r in zf_rows], zf_email)
-                    ztoken = ziflow_runs.store_plan(
+                    ztoken = zf_runs.store_plan(
                         zplan, card_boards={str(r.get("card_id")): str(r.get("pipe_id") or "") for r in zf_rows},
                         board_names={p["id"]: p["name"] for p in KNOWN_PIPES},
                         old_label=user_label, new_label="",
                     )
                     zf_total = len(zplan.changes)
-                    zf_run_id = ziflow_runs.start_run(
-                        ztoken, "", operator_email=operator_email,
-                        client_factory=lambda: build_ziflow_client(cfg),
-                        on_item=_record_ziflow_item, pause=ZIFLOW_PAUSE_SECONDS,
-                        meta={"undo_of": batch_id},
-                    )
+                    zf_run_id = zf_runs.start_run(
+                        ztoken, "", operator_email=operator_email, meta={"undo_of": batch_id})
+                    ctl.save_result({"ziflow_run_id": zf_run_id, "ziflow_total": zf_total})
                 except Exception as exc:  # noqa: BLE001 - Pipefy is already undone
                     log.exception("Ziflow undo failed to start")
                     zf_message = f"Couldn't start taking them off Ziflow reviews: {exc}"
+        if zf_rows:
             # Cards with only Ziflow stages left are handled by that run.
             done_ids |= {str(r.get("card_id")) for r in zf_rows} - set(by_card)
 
@@ -6397,17 +6618,24 @@ def _build_app(config_path: str) -> Flask:
                     "cards are skipped)."
                 )
 
-        return jsonify({
+        return {
             "removed": removed,
             "skipped": skipped,
+            "failed": len(by_card) - removed - skipped,
             "errors": errors,
             "results": results,
             "batch_ended": batch_ended,
             "ziflow_run_id": zf_run_id,
             "ziflow_total": zf_total,
             "ziflow_message": zf_message,
-        })
+        }
 
+    runner = JobRunner(
+        job_store, {"apply": _run_apply_job, "undo": _run_undo_job, ziflow_runs.JOB_KIND: _run_ziflow_job},
+        concurrency=JOB_CONCURRENCY)
+    app.extensions["swap_jobs"] = {"store": job_store, "runner": runner}
+    if role == "web" and run_jobs_here:
+        runner.start_when_needed()
     return app
 
 

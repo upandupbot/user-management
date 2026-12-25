@@ -385,6 +385,34 @@ class CardPlan:
     product: str = ""  # product display string, when discoverable
 
 
+def card_plan_to_dict(plan: CardPlan) -> Dict[str, Any]:
+    """A plan as plain JSON, to keep it in the database between the scan
+    and the Apply (``card_plan_from_dict`` reverses it)."""
+    return {
+        "card_id": plan.card_id, "card_url": plan.card_url, "title": plan.title,
+        "phase_name": plan.phase_name, "skipped_reason": plan.skipped_reason,
+        "client": plan.client or "", "product": plan.product or "",
+        "actions": [{
+            "scope": a.scope, "field_id": a.field_id, "old_ids": list(a.old_ids), "new_ids": list(a.new_ids),
+            "field_label": a.field_label, "mode": a.mode,
+            "old_names": list(a.old_names or []), "new_names": list(a.new_names or []),
+        } for a in plan.actions],
+    }
+
+
+def card_plan_from_dict(d: Dict[str, Any]) -> CardPlan:
+    return CardPlan(
+        card_id=str(d.get("card_id") or ""), card_url=d.get("card_url") or "", title=d.get("title") or "",
+        phase_name=d.get("phase_name") or "", skipped_reason=d.get("skipped_reason"),
+        client=d.get("client") or "", product=d.get("product") or "",
+        actions=[PlannedAction(
+            scope=a["scope"], field_id=a.get("field_id"), old_ids=list(a.get("old_ids") or []),
+            new_ids=list(a.get("new_ids") or []), field_label=a.get("field_label"), mode=a.get("mode") or "swap",
+            old_names=list(a.get("old_names") or []), new_names=list(a.get("new_names") or []),
+        ) for a in d.get("actions") or []],
+    )
+
+
 def plan_card(
     card: Dict[str, Any],
     *,

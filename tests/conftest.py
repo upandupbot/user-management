@@ -24,6 +24,7 @@ _REAL_SETTINGS = (
     "SWAP_AUDIT_SERVICE_ACCOUNT_JSON", "SWAP_AUDIT_WEBHOOK_URL",
     "PAPERTRAIL_LOG_TOKEN", "PAPERTRAIL_LOG_URL", "SWAP_URL_PREFIX", "SWAP_ENV_LABEL", "SWAP_PIPES",
     "SWAP_DB_URL", "SWAP_DB_HOST", "SWAP_DB_USER", "SWAP_DB_PASSWORD", "SWAP_DB_SSL_CA", "ZIFLOW_TOKEN", "ZIFLOW_API_URL",
+    "SWAP_JOB_WORKER", "SWAP_JOB_QUEUE",
 )
 
 
@@ -40,3 +41,16 @@ def _isolate_config(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("PIPEFY_API_TOKEN", "test-token")
     monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def _stop_job_runners(monkeypatch):
+    """Stop the worker threads each test's app starts."""
+    from swap_assignee import jobs
+
+    started = []
+    start = jobs.JobRunner.start
+    monkeypatch.setattr(jobs.JobRunner, "start", lambda self: (started.append(self), start(self))[1])
+    yield
+    for runner in started:
+        runner.stop(timeout=5)

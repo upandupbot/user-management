@@ -4,9 +4,7 @@ records each stage."""
 import json
 import time
 
-import pytest
-
-from swap_assignee import web, ziflow_runs
+from swap_assignee import web
 from swap_assignee.history_groups import change_mode, change_sentence, group_changes
 from swap_assignee.ziflow_client import ZiflowError
 
@@ -14,13 +12,6 @@ from tests.test_web_operations import _client
 from tests.test_ziflow_plan import BOT, member, proof, stage
 
 OLD, NEW = "kate@dydx.digital", "robyn@dydx.digital"   # the users _client resolves
-
-
-@pytest.fixture(autouse=True)
-def _clean():
-    ziflow_runs._reset_for_tests()
-    yield
-    ziflow_runs._reset_for_tests()
 
 
 class FakeZiflow:

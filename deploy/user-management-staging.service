@@ -30,6 +30,9 @@ Environment=SWAP_AUDIT_STORE=/home/ubuntu/.swap_assignee/history-staging.jsonl
 # With SWAP_PIPES set, staging shows only those pipes and refuses any
 # other pipe, so it can't change cards on the real boards.
 
+# Changes run inside this app, from a queue of its own, so staging needs no
+# separate worker service and never touches live changes.
+
 # One worker, 2 threads: enough for testing, and lighter than live.
 ExecStart=/home/ubuntu/user-management-staging/.venv/bin/gunicorn \
     --workers 1 --threads 2 --timeout 600 \
