@@ -26,7 +26,11 @@ MODE_LABELS = {
     "client": "Added to client cards",
     "undo": "Saved change undone",
     "ziflow": "Ziflow reviews moved",
+    "ziflow_add": "Added to Ziflow reviews",
+    "ziflow_remove": "Taken off Ziflow reviews",
 }
+
+ZIFLOW_MODES = ("ziflow", "ziflow_add", "ziflow_remove")
 
 _CLIENT_MATCH_RE = re.compile(r'^\s*client match\s*[“"](.*?)[”"]\s*$', re.IGNORECASE)
 
@@ -61,10 +65,11 @@ def client_match_text(record: Dict[str, Any]) -> str:
 
 
 def change_mode(record: Dict[str, Any]) -> str:
-    """replace | coassign | client | undo | ziflow, from what the audit row stores."""
+    """replace | coassign | client | undo | ziflow | ziflow_add | ziflow_remove,
+    from what the audit row stores."""
     op = str(record.get("operation") or "replace").strip().casefold()
-    if op == "ziflow":
-        return "ziflow"
+    if op in ZIFLOW_MODES:
+        return op
     if op == "remove":
         return "undo"
     if op in ("add", "assign"):
@@ -96,6 +101,10 @@ def change_sentence(group: Dict[str, Any]) -> str:
         return f"{new} was added alongside {old} on {_jobs(n)}{where}."
     if mode == "ziflow":
         return f"{new} took over {old}'s Ziflow reviews on {_jobs(n)}{where}."
+    if mode == "ziflow_add":
+        return f"{new} was added to Ziflow reviews on {_jobs(n)}{where}."
+    if mode == "ziflow_remove":
+        return f"{old} was taken off Ziflow reviews on {_jobs(n)}{where} (undoing a saved change)."
     if mode == "client":
         client = group.get("client_match") or "client"
         return f"{new} was added to {n} {client} job{'' if n == 1 else 's'}{where}."
@@ -146,7 +155,8 @@ def group_changes(records: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "client_match": client_match_text(rec),
                 "run_id": run_id,
             }
-            group["old_person"] = "" if group["mode"] == "client" else person_label(group["old_user"])
+            group["old_person"] = "" if group["mode"] in ("client", "ziflow_add") and group["client_match"] \
+                else person_label(group["old_user"])
             group["new_person"] = person_label(group["new_user"])
             if group["old_person"] and group["old_person"] == group["new_person"]:
                 # Same display name on two accounts: say which account is which.

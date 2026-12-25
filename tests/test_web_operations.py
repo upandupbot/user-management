@@ -198,15 +198,20 @@ def test_notifications_api_returns_notification_collection(monkeypatch):
 
 
 def test_notifications_are_scoped_by_viewer_agency(monkeypatch):
+    # Recent rows: the bell only looks back 30 days.
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    ts1 = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ts2 = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     records = [
         {
-            "ts": "2026-11-10T10:00:00Z", "operator_email": "simphiwe@levergy.co.za",
+            "ts": ts1, "operator_email": "simphiwe@levergy.co.za",
             "old_user": "Magda <magda@levergy.co.za>", "new_user": "Simphiwe <simphiwe@levergy.co.za>",
             "pipe_id": "1", "card_id": "C1", "pipe_name": "Creative", "client": "Acme",
             "operation": "replace", "status": "ok",
         },
         {
-            "ts": "2026-11-10T09:00:00Z", "operator_email": "operator@upandupgroup.com",
+            "ts": ts2, "operator_email": "operator@upandupgroup.com",
             "old_user": "Old <old@upandupgroup.com>", "new_user": "New <new@upandupgroup.com>",
             "pipe_id": "1", "card_id": "C2", "pipe_name": "Creative", "client": "Globex",
             "operation": "replace", "status": "ok",

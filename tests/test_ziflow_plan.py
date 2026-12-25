@@ -55,7 +55,8 @@ def test_body_when_new_person_is_already_on_the_stage():
     st = stage("s1", members=[member("b", BOT), member("o", OLD), member("n", NEW)])
     body = zp.stage_swap_body(st, OLD, NEW)
     assert body["members"] == [{"id": "b"}, {"id": "n"}]  # not added twice
-    assert body["final_status_calculation"] == {"type": "primary_decision_maker", "reviewer_id": "n"}
+    # Ziflow refuses reviewer_id here (422 "reviewer email or id is missing"), so it's the email.
+    assert body["final_status_calculation"] == {"type": "primary_decision_maker", "reviewer_email": NEW}
 
 
 def test_body_refuses_primary_handover_to_someone_without_decision_rights():

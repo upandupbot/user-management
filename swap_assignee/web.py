@@ -84,7 +84,14 @@ from .cover_store import build_cover_store
 from .db_store import build_db_stores
 from . import ziflow_runs
 from .ziflow_client import build_ziflow_client, proof_card_id
-from .ziflow_plan import fetch_card_boards, plan_reviewer_swap
+from .ziflow_plan import (
+    KIND_ADD,
+    KIND_REMOVE,
+    fetch_card_boards,
+    plan_reviewer_add,
+    plan_reviewer_remove,
+    plan_reviewer_swap,
+)
 
 
 log = logging.getLogger("swap_assignee.web")
@@ -1896,6 +1903,8 @@ __ENV_BANNER__
             <option value="client">Added to client cards</option>
             <option value="undo">Saved change undone</option>
             <option value="ziflow">Ziflow reviews moved</option>
+            <option value="ziflow_add">Added to Ziflow reviews</option>
+            <option value="ziflow_remove">Taken off Ziflow reviews</option>
           </select>
         </div>
         <div><label for="historyDays">Period</label>
@@ -1937,7 +1946,7 @@ __ENV_BANNER__
     <div class="dev-body">
 
       <h4>Ziflow: left alone</h4>
-      <div id="zfDevSkipped" class="small" style="margin-bottom: 18px;">Run a Replace search to see which Ziflow reviews were left alone and why.</div>
+      <div id="zfDevSkipped" class="small" style="margin-bottom: 18px;">Run a search to see which Ziflow reviews were left alone and why.</div>
 
       <h4>Advanced settings</h4>
       <div class="row">
@@ -1991,7 +2000,7 @@ __ENV_BANNER__
     <p id="confirmText"></p>
     <div id="zfConfirm" class="hidden">
       <label class="zf-opt"><input type="checkbox" id="zfConfirmCb" checked>
-        <div><div class="t">Also move their Ziflow reviews</div><div class="s" id="zfConfirmText"></div></div>
+        <div><div class="t" id="zfConfirmTitle">Also move their Ziflow reviews</div><div class="s" id="zfConfirmText"></div></div>
       </label>
     </div>
     <div id="coverForm" class="hidden" style="margin: 22px 0 10px; padding: 22px 24px; border: 1px solid var(--border); border-radius: 16px;">
@@ -2077,6 +2086,7 @@ __ENV_BANNER__
         <tbody id="coverTbody"></tbody>
       </table>
     </div>
+    <div id="coverZfStatus" class="small hidden" style="margin-top: 10px;"></div>
     <div class="actions">
       <span class="small" id="coverStatus" style="margin-right: auto; color: var(--muted);"></span>
       <button id="coverClose" class="ghost">Close</button>
@@ -2794,7 +2804,10 @@ function zfName(label) {
 
 function zfPlural(n, one, many) { return `${n} ${n === 1 ? one : (many || one + 's')}`; }
 
-function zfColumnOn() { return wizOperation === 'replace' && zfState !== 'off'; }
+function zfColumnOn() { return ['replace', 'add', 'assign'].includes(wizOperation) && zfState !== 'off'; }
+
+// Replace moves reviews; Add co-assignee and Add to a client's cards add them.
+function zfAdding() { return zfPlan ? zfPlan.kind === 'add' : wizOperation !== 'replace'; }
 
 function resetZiflow() {
   zfPlan = null;
@@ -2807,7 +2820,7 @@ function resetZiflow() {
   const c = $('ziflowCard');
   c.innerHTML = '';
   c.classList.add('hidden');
-  $('zfDevSkipped').textContent = 'Run a Replace search to see which Ziflow reviews were left alone and why.';
+  $('zfDevSkipped').textContent = 'Run a search to see which Ziflow reviews were left alone and why.';
 }
 
 function zfPlanReady(evt) {
@@ -2840,10 +2853,13 @@ function zfCellHtml(cardId) {
     const moved = vals.filter(r => r.result === 'done' || r.result === 'already done').length;
     const failed = vals.filter(r => r.result === 'failed');
     const skipped = vals.filter(r => r.result === 'skipped');
-    if (st.activeRun) return `<span class="zf-n"><i></i>Moving, ${moved} of ${total}</span>`;
-    let h = `<span class="zf-n">${moved === total ? `${moved} moved` : `${moved} of ${total} moved`}</span>`;
+    const adding = zfAdding();
+    if (st.activeRun) return `<span class="zf-n"><i></i>${adding ? 'Adding' : 'Moving'}, ${moved} of ${total}</span>`;
+    const verb = adding ? 'added' : 'moved';
+    let h = `<span class="zf-n">${moved === total ? `${moved} ${verb}` : `${moved} of ${total} ${verb}`}</span>`;
     if (failed.length) {
-      h += `<div class="zf-err small">${escapeHtml(failed.map(f => f.stage).join(', '))} didn't move</div>` +
+      const miss = adding ? (failed.length === 1 ? "wasn't added" : "weren't added") : "didn't move";
+      h += `<div class="zf-err small">${escapeHtml(failed.map(f => f.stage).join(', '))} ${miss}</div>` +
         `<button type="button" class="ghost sm zf-retry" data-run-id="${escapeAttr(st.lastRun || '')}">Retry</button>`;
     }
     if (skipped.length) {
@@ -2866,9 +2882,16 @@ function zfStagesHtml(cardId) {
   const prim = list.filter(x => x.primary).length;
   const primText = !prim ? '' : `${who} becomes primary decision maker on ` +
     (prim === list.length ? (prim === 1 ? 'it' : `all ${prim}`) : `${prim} of them`) + '.';
-  return `<div class="zf-stages"><div class="lbl">Ziflow review stages that move to ${who}</div>` +
+  const adding = zfAdding();
+  const note = adding ? `${who} gets the same rights as ${escapeHtml(zfAnchorText())}. Primary decision maker stays the same.` : primText;
+  return `<div class="zf-stages"><div class="lbl">${adding ? `Ziflow review stages ${who} joins` : `Ziflow review stages that move to ${who}`}</div>` +
     `<div class="zf-chips">${chips}</div>` +
-    (primText ? `<div class="small" style="margin-top: 6px; color: var(--muted);">${primText}</div>` : '') + '</div>';
+    (note ? `<div class="small" style="margin-top: 6px; color: var(--muted);">${note}</div>` : '') + '</div>';
+}
+
+// Whose rights the added person copies, for the add modes.
+function zfAnchorText() {
+  return wizOperation === 'add' && zfPlan && zfPlan.old ? zfName(zfPlan.old) : 'the person already in that role';
 }
 
 function paintAllZf() {
@@ -2908,19 +2931,30 @@ function renderZiflowError(message) {
 
 // What the Apply dialog says about Ziflow for the ticked jobs (null: say nothing).
 function zfConfirmInfo(ids) {
-  if (wizOperation !== 'replace' || zfState === 'off') return null;
+  if (!zfColumnOn()) return null;
+  const adding = zfAdding();
+  const title = adding ? 'Also add them to Ziflow reviews' : 'Also move their Ziflow reviews';
   if (zfState === 'error') {
-    return { enabled: false, text: "Ziflow couldn't be checked, so their reviews won't move. Move them by hand in Ziflow." };
+    return { title, enabled: false, text: adding
+      ? "Ziflow couldn't be checked, so they won't be added to reviews. Add them by hand in Ziflow."
+      : "Ziflow couldn't be checked, so their reviews won't move. Move them by hand in Ziflow." };
   }
   if (zfState === 'checking') {
-    return { enabled: true, text: 'Still checking Ziflow. Their reviews on these jobs move as soon as that finishes.' };
+    return { title, enabled: true, text: adding
+      ? 'Still checking Ziflow. They join the reviews on these jobs as soon as that finishes.'
+      : 'Still checking Ziflow. Their reviews on these jobs move as soon as that finishes.' };
   }
   const picked = ids.map(String).filter(id => (zfByCard.get(id) || []).length);
   if (!picked.length) return null;
   const stages = picked.reduce((n, id) => n + zfByCard.get(id).length, 0);
   const prim = picked.reduce((n, id) => n + zfByCard.get(id).filter(x => x.primary).length, 0);
   const who = zfName(zfPlan && zfPlan.new);
+  if (adding) {
+    return { title, enabled: true, text: `${zfPlural(stages, 'review stage')} on ${zfPlural(picked.length, 'job')}, ` +
+      `with the same rights as ${zfAnchorText()}. Primary decision maker stays the same.` };
+  }
   return {
+    title,
     enabled: true,
     text: `${zfPlural(stages, 'review stage')} on ${zfPlural(picked.length, 'job')}.` +
       (prim ? ` ${who} becomes primary decision maker on ${prim === stages ? (stages === 1 ? 'it' : `all ${stages}`) : prim}.` : ''),
@@ -2928,20 +2962,24 @@ function zfConfirmInfo(ids) {
 }
 
 async function maybeStartZiflow(g, applied) {
-  if (wizOperation !== 'replace' || !g.zfMove) return;
+  if (!g.zfMove) return;
+  // An addition saved for undo also saves the Ziflow stages it adds.
+  const cover = (applied && applied.cover_saved > 0 && wizCoverBatchId) ? wizCoverBatchId : '';
   // Only the jobs this Apply changed: unticked jobs keep their Ziflow reviewers.
   const cardIds = ((applied && applied.plans) || [])
     .filter(p => p.status === 'ok' || p.status === 'partial')
     .map(p => String(p.card_id));
   if (!cardIds.length) return;
-  if (zfState === 'checking') { _zfPending.push({ g, cardIds }); return; }
+  if (zfState === 'checking') { _zfPending.push({ g, cardIds, cover }); return; }
   if (zfState !== 'ready') return;
   const ids = cardIds.filter(id => (zfByCard.get(id) || []).length);
   if (!ids.length) return;
   ids.forEach(id => { zfCard(id).activeRun = 'starting'; });
   paintAllZf();
   try {
-    const data = await api('/api/ziflow/start', { token: zfPlan.token, pipe_id: g.id, card_ids: ids, operator_email: operatorEmail });
+    const data = await api('/api/ziflow/start', {
+      token: zfPlan.token, pipe_id: g.id, card_ids: ids, operator_email: operatorEmail, cover_batch: cover,
+    });
     if (data.run_id) {
       trackZiflowRun(data.run_id, g, ids);
     } else {
@@ -2958,8 +2996,8 @@ async function maybeStartZiflow(g, applied) {
 function zfRunPending() {
   const pending = _zfPending;
   _zfPending = [];
-  pending.forEach(({ g, cardIds }) => {
-    maybeStartZiflow(g, { plans: cardIds.map(id => ({ card_id: id, status: 'ok' })) });
+  pending.forEach(({ g, cardIds, cover }) => {
+    maybeStartZiflow(g, { plans: cardIds.map(id => ({ card_id: id, status: 'ok' })), cover_saved: cover ? 1 : 0 });
   });
 }
 
@@ -2974,7 +3012,7 @@ function trackZiflowRun(runId, g, ids) {
   ids.forEach(id => { zfCard(id).activeRun = runId; });
   zfRuns.set(runId, { g, timer: null });
   paintAllZf();
-  zfBoardLine(g, `Ziflow: moving review stages in the background. You can keep working.`);
+  zfBoardLine(g, `Ziflow: ${zfAdding() ? 'adding them to' : 'moving'} review stages in the background. You can keep working.`);
   const poll = async () => {
     let run;
     try { run = await api(`/api/ziflow/runs/${encodeURIComponent(runId)}`); }
@@ -2984,7 +3022,7 @@ function trackZiflowRun(runId, g, ids) {
     if (run) {
       (run.items || []).forEach(it => { zfCard(it.card_id).results.set(it.key, it); });
       if (run.status === 'running') {
-        zfBoardLine(g, `Ziflow: moving review stages, ${run.finished || 0} of ${run.total} done. You can keep working.`);
+        zfBoardLine(g, `Ziflow: ${run.kind === 'add' ? 'adding them to' : 'moving'} review stages, ${run.finished || 0} of ${run.total} done. You can keep working.`);
       }
     }
     if (!run || run.status === 'running') {
@@ -3009,9 +3047,10 @@ function finishZiflowRun(g, run) {
   const moved = (k['done'] || 0) + (k['already done'] || 0);
   const failed = k['failed'] || 0;
   const lead = run.retry_of ? 'Ziflow retry' : 'Ziflow';
+  const what = run.kind === 'add' ? `added to ${zfPlural(moved, 'review stage')}` : `${zfPlural(moved, 'review stage')} moved`;
   zfBoardLine(g, failed
-    ? `${lead}: ${zfPlural(moved, 'review stage')} moved, ${failed} didn't. Use Retry on the job.`
-    : `${lead}: ${zfPlural(moved, 'review stage')} moved. Review tasks show in Slipstream within a minute.`, !!failed);
+    ? `${lead}: ${what}, ${failed} didn't go through. Use Retry on the job.`
+    : `${lead}: ${what}. Review tasks show in Slipstream within a minute.`, !!failed);
   try { loadHistory(); } catch (e) {}
   try { loadNotifications(); } catch (e) {}
   if (document.hidden) {
@@ -3381,6 +3420,7 @@ function askApplyGroup(g) {
   const zf = zfConfirmInfo(ids);
   $('zfConfirm').classList.toggle('hidden', !zf);
   if (zf) {
+    $('zfConfirmTitle').textContent = zf.title;
     $('zfConfirmText').textContent = zf.text;
     $('zfConfirmCb').checked = zf.enabled;
     $('zfConfirmCb').disabled = !zf.enabled;
@@ -4158,16 +4198,68 @@ function renderCovers(covers) {
   });
 }
 
+function coverZfLine(html, isError) {
+  const el = $('coverZfStatus');
+  el.innerHTML = html;
+  el.classList.remove('hidden');
+  el.classList.toggle('zf-err', !!isError);
+}
+
+function trackCoverZiflow(runId, who) {
+  coverZfLine(`Ziflow: taking ${escapeHtml(who)} off the review stages this tool added them to\u2026`);
+  const poll = async () => {
+    let run = null;
+    try { run = await api(`/api/ziflow/runs/${encodeURIComponent(runId)}`); } catch (e) { run = null; }
+    if (!run || run.status === 'running') {
+      if (run) coverZfLine(`Ziflow: taking ${escapeHtml(who)} off review stages, ${run.finished || 0} of ${run.total} done\u2026`);
+      setTimeout(poll, 2000);
+      return;
+    }
+    const k = run.counts || {};
+    const off = (k['done'] || 0) + (k['already done'] || 0);
+    const kept = run.items.filter(i => i.result === 'skipped');
+    const failed = run.items.filter(i => i.result === 'failed');
+    let h = `Ziflow: ${escapeHtml(who)} is off ${zfPlural(off, 'review stage')}.`;
+    if (kept.length) {
+      h += ` ${zfPlural(kept.length, 'stage')} left as is: ` +
+        escapeHtml(kept.map(i => `${i.stage} (${String(i.detail || '').toLowerCase()})`).join(', ')) + '.';
+    }
+    if (failed.length) {
+      h += ` ${escapeHtml(failed.map(i => i.stage).join(', '))} didn't go through. ` +
+        `<button type="button" class="ghost sm" id="coverZfRetry">Retry</button>`;
+    }
+    coverZfLine(h, failed.length > 0);
+    const btn = $('coverZfRetry');
+    if (btn) btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        const data = await api('/api/ziflow/retry', { run_id: runId, operator_email: operatorEmail });
+        if (data.run_id) trackCoverZiflow(data.run_id, who);
+      } catch (e) {
+        btn.disabled = false;
+        coverZfLine(`Ziflow retry didn't start: ${escapeHtml(e.message || String(e))}`, true);
+      }
+    });
+    try { loadHistory(); } catch (e) {}
+    try { loadNotifications(); } catch (e) {}
+  };
+  setTimeout(poll, 1500);
+}
+
 function groupCoverRows(rows) {
   const map = new Map();
   rows.forEach(r => {
     const key = String(r.card_id);
     const e = map.get(key) || {
       card_id: key, card_url: r.card_url, title: r.title,
-      pipe_name: r.pipe_name, client: r.client, roles: [],
+      pipe_name: r.pipe_name, client: r.client, roles: [], zf: 0,
     };
-    const role = r.scope === 'card' ? 'Card-level' : (r.field_label || r.field_id || r.scope);
-    if (role && !e.roles.includes(role)) e.roles.push(role);
+    if (r.scope === 'ziflow') {
+      e.zf += 1;  // a Ziflow review stage saved with this job
+    } else {
+      const role = r.scope === 'card' ? 'Card-level' : (r.field_label || r.field_id || r.scope);
+      if (role && !e.roles.includes(role)) e.roles.push(role);
+    }
     map.set(key, e);
   });
   return Array.from(map.values());
@@ -4182,6 +4274,8 @@ async function openCoverModal(batch) {
     `Removes ${who} from the cards below \u2014 only the roles this tool added them to. ` +
     'Untick anything they should stay on.';
   $('coverStatus').textContent = '';
+  $('coverZfStatus').textContent = '';
+  $('coverZfStatus').classList.add('hidden');
   $('coverSearch').value = '';
   $('coverRemoveBtn').disabled = true;
   $('coverTbody').innerHTML = '<tr><td colspan="6" class="small" style="padding:14px;">Loading\u2026</td></tr>';
@@ -4250,7 +4344,7 @@ function renderCoverRows() {
       <td>${cardCell}</td>
       <td class="small">${escapeHtml(c.pipe_name || '')}</td>
       <td class="small">${escapeHtml(c.client || '')}</td>
-      <td class="small">${escapeHtml(c.roles.join(', '))}</td>
+      <td class="small">${escapeHtml(c.roles.concat(c.zf ? [`Ziflow reviews (${c.zf})`] : []).join(', '))}</td>
       <td class="cover-state small">\u2014</td>
     `;
     tbody.appendChild(tr);
@@ -4292,7 +4386,9 @@ $('coverRemoveBtn').addEventListener('click', async () => {
   const ids = coverSelectedIds();
   if (!ids.length) return;
   const who = _coverBatch.cover_user_name || _coverBatch.cover_user_email || 'the co-assignee';
-  if (!window.confirm(`Remove ${who} from ${ids.length} card${ids.length === 1 ? '' : 's'}? Only the roles this tool added them to are touched.`)) return;
+  const withZf = _coverCards.some(c => c.zf && ids.includes(c.card_id));
+  if (!window.confirm(`Remove ${who} from ${ids.length} card${ids.length === 1 ? '' : 's'}? ` +
+    `Only the roles${withZf ? ' and Ziflow review stages' : ''} this tool added them to are touched.`)) return;
   _coverBusy = true;
   $('coverRemoveBtn').disabled = true;
   $('coverSpin').classList.add('on');
@@ -4321,6 +4417,8 @@ $('coverRemoveBtn').addEventListener('click', async () => {
     if (data.skipped) bits.push(`${data.skipped} already gone`);
     if ((data.errors || []).length) bits.push(`${data.errors.length} error(s)`);
     $('coverStatus').textContent = bits.join(' \u00b7 ') + (data.batch_ended ? ' \u2014 fully undone; removed from Previous co-assignee additions.' : '');
+    if (data.ziflow_run_id) trackCoverZiflow(data.ziflow_run_id, who);
+    else if (data.ziflow_message) coverZfLine(escapeHtml(data.ziflow_message), true);
     loadCovers();
   } catch (e) {
     $('coverStatus').textContent = 'Remove failed: ' + (e.message || e);
@@ -4718,7 +4816,7 @@ def _build_app(config_path: str) -> Flask:
             # already know about them; History has them). Keep your own
             # failures, and everything other people did.
             if (viewer and normalize_email(change.get("operator_email")) == viewer and not failed
-                    and change.get("mode") != "ziflow"):
+                    and not str(change.get("mode") or "").startswith("ziflow")):
                 continue
             notifications.append({
                 "id": "change:" + (change.get("run_id") or f"{change.get('ts')}:{change.get('pipe_id')}:{change.get('mode')}"),
@@ -5283,7 +5381,7 @@ def _build_app(config_path: str) -> Flask:
                     yield json.dumps({"type": "error", "message": str(exc), "kind": "resolution"}) + "\n"
                     return
                 new_u = None
-                if operation == "replace" and ziflow_enabled:
+                if operation in ("replace", "add") and ziflow_enabled:
                     try:
                         new_u = _discover_resolve_user(
                             client, KNOWN_PIPES, new_input, org_id_override or cfg.org_id
@@ -5389,9 +5487,12 @@ def _build_app(config_path: str) -> Flask:
                             "roles": roles_seen,
                             "jobs_checked": len(crucial_jobs),
                         }) + "\n"
-                if operation == "replace" and ziflow_enabled and new_u is not None:
+                if operation in ("replace", "add") and ziflow_enabled and new_u is not None:
                     yield json.dumps({"type": "ziflow_checking"}) + "\n"
-                    yield json.dumps(_ziflow_scan_event(old_u, new_u, pipe_ids)) + "\n"
+                    if operation == "replace":
+                        yield json.dumps(_ziflow_scan_event(old_u, new_u, pipe_ids)) + "\n"
+                    else:
+                        yield json.dumps(_ziflow_add_scan_event(new_u, pipe_ids, anchor_u=old_u)) + "\n"
                 yield json.dumps({
                   "type": "all_done", "pipes_scanned": pipes_scanned,
                   "total_plans": total_plans, "operation": operation,
@@ -5436,24 +5537,110 @@ def _build_app(config_path: str) -> Flask:
             log.warning("Ziflow plan failed: %s", exc)
             return {"type": "ziflow_error", "message": f"Couldn't check Ziflow reviews: {exc}"}
 
+    def _ziflow_add_scan_event(new_u, pipe_ids, *, anchor_u=None, card_people=None,
+                               card_pipes=None, old_label: str = "") -> Dict[str, Any]:
+        """Plan the Ziflow side of an add. Co-assignee: ``anchor_u`` is the
+        person they're added next to. Client cards: ``card_people`` maps each
+        matched job card to the emails of the people in the chosen role on
+        it, and ``card_pipes`` gives each card's board. Never raises."""
+        new_email = (getattr(new_u, "email", "") or "").strip()
+        try:
+            if not new_email:
+                raise ValueError("their email address isn't known")
+            zc = build_ziflow_client(cfg)
+            if card_people is None:
+                anchor_email = (getattr(anchor_u, "email", "") or "").strip()
+                if not anchor_email:
+                    raise ValueError("the other person's email address isn't known")
+                proofs = list(zc.search_reviewer_proofs(anchor_email))
+                unreadable: set = set()
+                boards = fetch_card_boards(client, [c for c in (proof_card_id(p) for p in proofs) if c],
+                                           unreadable=unreadable)
+                plan = plan_reviewer_add({anchor_email: proofs}, new_email, card_boards=boards,
+                                         ticked_boards={str(x) for x in pipe_ids}, unreadable_cards=unreadable)
+                old_label = _user_label(anchor_u)
+            else:
+                emails = sorted({e for es in card_people.values() for e in es if e})
+                by_anchor = {e: list(zc.search_reviewer_proofs(e)) for e in emails}
+                boards = {str(k): str(v) for k, v in (card_pipes or {}).items()}
+                plan = plan_reviewer_add(by_anchor, new_email, card_anchors=card_people, card_boards=boards,
+                                         ticked_boards={str(x) for x in pipe_ids})
+            token = ziflow_runs.store_plan(
+                plan, card_boards=boards, board_names={p["id"]: p["name"] for p in KNOWN_PIPES},
+                old_label=old_label, new_label=_user_label(new_u),
+            )
+            return {"type": "ziflow_plan", **ziflow_runs.plan_view(token)}
+        except Exception as exc:  # noqa: BLE001 - never break the scan
+            log.warning("Ziflow add plan failed: %s", exc)
+            return {"type": "ziflow_error", "message": f"Couldn't check Ziflow reviews: {exc}"}
+
+    def _emails_for_ids(ids, pipe_ids, org_id) -> Dict[str, str]:
+        """{Pipefy user id: email} from the boards' members (cached), then
+        the organisation's users for anyone not found."""
+        want = {str(i) for i in ids}
+        out: Dict[str, str] = {}
+        for pid in pipe_ids:
+            if want <= set(out):
+                break
+            try:
+                for m in fetch_pipe_context(client, pid).get("members") or []:
+                    if str(m.id) in want and m.email:
+                        out[str(m.id)] = m.email
+            except Exception as exc:  # noqa: BLE001
+                log.warning("member emails: pipe %s: %s", pid, exc)
+        if not want <= set(out) and org_id:
+            try:
+                for u in fetch_org_users(client, org_id):
+                    if str(u.id) in want and u.email:
+                        out.setdefault(str(u.id), u.email)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("member emails: org users: %s", exc)
+        return out
+
     _ZF_STATUS = {"done": "ok", "already done": "ok", "skipped": "skipped", "failed": "error"}
+    _ZF_OPERATION = {KIND_ADD: "ziflow_add", KIND_REMOVE: "ziflow_remove"}
+    _ZF_FIELD = {KIND_ADD: "Ziflow reviewer (added)", KIND_REMOVE: "Ziflow reviewer (removed)"}
+    _ZF_VERB = {KIND_ADD: "added", KIND_REMOVE: "taken off"}
 
     def _record_ziflow_item(run: Dict[str, Any], change, res: Dict[str, str]) -> None:
-        """One History row and one Papertrail line per stage."""
+        """One History row and one Papertrail line per stage. An addition
+        saved for undo also remembers the stage with the saved change."""
+        kind = run.get("kind") or "swap"
+        pipe_id, board = run["pipe_id"], run["board"]
+        if not pipe_id:  # an undo run spans boards
+            try:
+                pipe_id = ziflow_runs.board_of(run["token"], change)
+                board = ziflow_runs.board_name(run["token"], pipe_id)
+            except KeyError:
+                pipe_id, board = "", ""
+        card_url = f"https://app.pipefy.com/open-cards/{change.card_id}" if change.card_id else ""
         rec = {c: "" for c in AUDIT_COLUMNS}
         rec.update({
             "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "operator_email": run["operator_email"], "os_user": "web", "source": "ziflow",
-            "pipe_id": run["pipe_id"], "pipe_name": run["board"], "card_id": change.card_id,
-            "card_url": f"https://app.pipefy.com/open-cards/{change.card_id}" if change.card_id else "",
+            "pipe_id": pipe_id, "pipe_name": board, "card_id": change.card_id,
+            "card_url": card_url,
             "title": change.proof_name, "phase": change.stage_name, "scope": "ziflow",
-            "field_label": "Ziflow reviewer" + (" (primary decision maker)" if change.was_primary else ""),
+            "field_label": _ZF_FIELD.get(kind)
+            or "Ziflow reviewer" + (" (primary decision maker)" if change.was_primary else ""),
             "old_user": run["old_label"], "new_user": run["new_label"],
-            "before": run["old_email"], "after": run["new_email"],
+            "before": "" if kind == KIND_ADD else run["old_email"],
+            "after": "" if kind == KIND_REMOVE else run["new_email"],
             "status": _ZF_STATUS.get(res["result"], "error"),
             "error": "" if res["result"] in ("done", "already done") else res.get("detail", ""),
-            "operation": "ziflow", "run_id": run["id"],
+            "operation": _ZF_OPERATION.get(kind, "ziflow"), "run_id": run["id"],
         })
+        cover_batch = (run.get("meta") or {}).get("cover_batch")
+        if kind == KIND_ADD and cover_batch and res["result"] == "done" and cover_store is not None:
+            try:
+                cover_store.record({"batch_id": cover_batch}, [{
+                    "pipe_id": pipe_id, "pipe_name": board, "card_id": change.card_id, "card_url": card_url,
+                    "title": change.proof_name, "scope": "ziflow",
+                    "field_id": f"{change.proof_id}:{change.stage_id}",
+                    "field_label": f"Ziflow: {change.stage_name}",
+                }])
+            except Exception:  # noqa: BLE001 - the stage is added; only the undo record failed
+                log.exception("saving a Ziflow stage for undo failed")
         try:
             audit_store.append([rec])
         except Exception as exc:  # noqa: BLE001
@@ -5462,8 +5649,10 @@ def _build_app(config_path: str) -> Flask:
             from .sheets_sink import safe_append
             safe_append(audit_sheet_sink, [rec])
         failed = res["result"] == "failed"
-        activity("Ziflow %s, %s: %s %s (run %s)%s", change.proof_name, change.stage_name,
-                 run["new_label"] or "new person", res["result"], run["id"],
+        who = (run["old_label"] if kind == KIND_REMOVE else run["new_label"]) or "someone"
+        activity("Ziflow %s, %s: %s %s%s (run %s)%s", change.proof_name, change.stage_name,
+                 who, _ZF_VERB.get(kind, ""), f", {res['result']}" if kind in _ZF_VERB else f" {res['result']}",
+                 run["id"],
                  f": {res.get('detail')}" if failed or res["result"] == "skipped" else "",
                  card_id=change.card_id or None, level=logging.ERROR if failed else logging.INFO)
 
@@ -5487,10 +5676,12 @@ def _build_app(config_path: str) -> Flask:
         if not card_ids:
             return jsonify({"run_id": None, "message": "No cards were changed, so no Ziflow reviews move."})
         try:
+            cover_batch = str(body.get("cover_batch") or "").strip()
             run_id = ziflow_runs.start_run(
                 token, pipe_id, card_ids=card_ids, operator_email=operator_email,
                 client_factory=lambda: build_ziflow_client(cfg),
                 on_item=_record_ziflow_item, pause=ZIFLOW_PAUSE_SECONDS,
+                meta={"cover_batch": cover_batch} if cover_batch else None,
             )
         except KeyError as exc:
             return jsonify({"error": str(exc.args[0] if exc.args else exc)}), 404
@@ -5594,6 +5785,13 @@ def _build_app(config_path: str) -> Flask:
                 except UserResolutionError as exc:
                     yield json.dumps({"type": "error", "message": str(exc), "kind": "resolution"}) + "\n"
                     return
+                zf_on = ziflow_enabled and bool(getattr(user, "email", ""))
+                if zf_on:
+                    yield json.dumps({"type": "ziflow_enabled"}) + "\n"
+                # Matched job card -> the people already in the chosen roles
+                # on it: the new person joins the Ziflow stages they review.
+                card_people_ids: Dict[str, set] = {}
+                card_pipes: Dict[str, str] = {}
                 total_plans = 0
                 pipes_scanned = 0
                 for pid in pipe_ids:
@@ -5655,6 +5853,10 @@ def _build_app(config_path: str) -> Flask:
                             cards_already += 1
                             return []
                         plans.append(plan)
+                        people = {str(i) for a in plan.actions for i in (a.old_ids or []) if str(i) != str(user.id)}
+                        if zf_on and people:
+                            card_people_ids[str(plan.card_id)] = people
+                            card_pipes[str(plan.card_id)] = pid
                         return [json.dumps({"type": "plan", "pipe_id": pid, "plan": _plan_to_dict(plan)}) + "\n"]
 
                     def _progress():
@@ -5738,6 +5940,16 @@ def _build_app(config_path: str) -> Flask:
                     }) + "\n"
                     total_plans += len(plans)
                     pipes_scanned += 1
+                if zf_on:
+                    yield json.dumps({"type": "ziflow_checking"}) + "\n"
+                    emails = _emails_for_ids({i for ids in card_people_ids.values() for i in ids},
+                                             pipe_ids, org_id_override)
+                    card_people = {cid: {emails[i] for i in ids if i in emails}
+                                   for cid, ids in card_people_ids.items()}
+                    yield json.dumps(_ziflow_add_scan_event(
+                        user, pipe_ids, card_people=card_people, card_pipes=card_pipes,
+                        old_label=f'client match \u201c{match_text}\u201d',
+                    )) + "\n"
                 yield json.dumps({
                     "type": "all_done", "pipes_scanned": pipes_scanned,
                     "total_plans": total_plans, "operation": "add",
@@ -6044,6 +6256,10 @@ def _build_app(config_path: str) -> Flask:
         if not rows:
             return jsonify({"error": "No matching active cards in this cover."}), 400
 
+        # Ziflow stages saved with the change are undone in Ziflow, not Pipefy.
+        zf_rows = [r for r in rows if (r.get("scope") or "") == "ziflow"]
+        rows = [r for r in rows if (r.get("scope") or "") != "ziflow"]
+
         # Group the stored rows by card: each card gets ONE read + the
         # removal scopes recorded for it.
         by_card: Dict[str, List[Dict[str, Any]]] = {}
@@ -6135,6 +6351,40 @@ def _build_app(config_path: str) -> Flask:
         activity("Undo finished by %s for \"%s\": %d removed, %d already gone, %d failed (run %s)",
                  operator_email, undo_name, removed, skipped, len(by_card) - removed - skipped, run_id,
                  level=logging.WARNING if len(by_card) - removed - skipped else logging.INFO)
+        zf_run_id, zf_total, zf_message = None, 0, ""
+        if zf_rows:
+            zf_email = str(batch.get("cover_user_email") or "").strip()
+            if not ziflow_enabled:
+                zf_message = "Ziflow isn't set up on this server, so their Ziflow reviews weren't changed."
+            elif not zf_email:
+                zf_message = "This saved change has no email address, so their Ziflow reviews weren't changed."
+            else:
+                try:
+                    zplan = plan_reviewer_remove([{
+                        "proof_id": str(r.get("field_id") or "").partition(":")[0],
+                        "stage_id": str(r.get("field_id") or "").partition(":")[2],
+                        "proof_name": r.get("title") or "",
+                        "stage_name": str(r.get("field_label") or "").replace("Ziflow: ", "", 1),
+                        "card_id": r.get("card_id") or "",
+                    } for r in zf_rows], zf_email)
+                    ztoken = ziflow_runs.store_plan(
+                        zplan, card_boards={str(r.get("card_id")): str(r.get("pipe_id") or "") for r in zf_rows},
+                        board_names={p["id"]: p["name"] for p in KNOWN_PIPES},
+                        old_label=user_label, new_label="",
+                    )
+                    zf_total = len(zplan.changes)
+                    zf_run_id = ziflow_runs.start_run(
+                        ztoken, "", operator_email=operator_email,
+                        client_factory=lambda: build_ziflow_client(cfg),
+                        on_item=_record_ziflow_item, pause=ZIFLOW_PAUSE_SECONDS,
+                        meta={"undo_of": batch_id},
+                    )
+                except Exception as exc:  # noqa: BLE001 - Pipefy is already undone
+                    log.exception("Ziflow undo failed to start")
+                    zf_message = f"Couldn't start taking them off Ziflow reviews: {exc}"
+            # Cards with only Ziflow stages left are handled by that run.
+            done_ids |= {str(r.get("card_id")) for r in zf_rows} - set(by_card)
+
         batch_ended = False
         if done_ids:
             try:
@@ -6153,6 +6403,9 @@ def _build_app(config_path: str) -> Flask:
             "errors": errors,
             "results": results,
             "batch_ended": batch_ended,
+            "ziflow_run_id": zf_run_id,
+            "ziflow_total": zf_total,
+            "ziflow_message": zf_message,
         })
 
     return app
