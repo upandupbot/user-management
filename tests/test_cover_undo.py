@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 
 import swap_assignee.web as web
+from tests._fakes import post_job
 from swap_assignee.cover_store import (
     BATCH_COLUMNS,
     BATCH_TAB,
@@ -225,12 +226,12 @@ def test_apply_with_cover_records_rows_and_remove_undoes_them(monkeypatch):
         "field_ids": ["creative_specialist"],
     }).get_json()
     assert prev["plans"], prev
-    applied = c.post("/api/apply", json={
+    applied = post_job(c, "/api/apply", {
         "token": prev["token"],
         "operator_email": "op@upandupgroup.com",
         "cover": {"save": True, "batch_id": "b1", "name": "Sam covering Alice",
                   "start_date": "2026-07-24", "end_date": "2026-08-04"},
-    }).get_json()
+    })
     assert applied["cards_changed"] == 1
     assert applied["cover_saved"] == 1
     assert store.tabs[CARD_TAB][0]["card_id"] == "C1"
@@ -243,9 +244,9 @@ def test_apply_with_cover_records_rows_and_remove_undoes_them(monkeypatch):
 
     # End the cover: Sam is on the card now; remove flips the record + batch.
     monkeypatch.setattr(web, "fetch_card", lambda client, cid: _card())
-    out = c.post("/api/covers/remove", json={
+    out = post_job(c, "/api/covers/remove", {
         "batch_id": "b1", "operator_email": "op@upandupgroup.com",
-    }).get_json()
+    })
     assert out["removed"] == 1
     assert out["errors"] == []
     assert out["batch_ended"] is True
@@ -260,9 +261,9 @@ def test_cover_remove_skips_cards_where_user_already_gone(monkeypatch):
     # Card no longer has Sam on the recorded field.
     monkeypatch.setattr(web, "fetch_card",
                         lambda client, cid: _card(field_ids=("300111",), assignees=()))
-    out = c.post("/api/covers/remove", json={
+    out = post_job(c, "/api/covers/remove", {
         "batch_id": "b1", "operator_email": "op@upandupgroup.com",
-    }).get_json()
+    })
     assert out["removed"] == 0
     assert out["skipped"] == 1
     assert out["results"][0]["status"] == "already_removed"

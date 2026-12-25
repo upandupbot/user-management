@@ -142,8 +142,11 @@ fly deploy
 
 Notes:
 
-- The server runs `gunicorn --workers 1 --threads 8` — keep **one worker**;
-  preview plans and the Developer-panel log ring live in process memory.
+- The server runs `gunicorn --workers 1 --threads 4` — keep **one worker**;
+  the Developer live log and the sign-in limit live in process memory. Changes
+  run as background jobs inside the app unless `SWAP_JOB_WORKER=external` is
+  set and `python -m swap_assignee.worker` runs alongside it (needs the shared
+  database).
 - Free-tier disks are ephemeral, so the local JSONL audit history resets on
   redeploy/restart. Configure the Google Sheets sink if you need a durable
   audit trail when hosted.

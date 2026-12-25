@@ -215,6 +215,28 @@ def stage_remove_body(stage: Dict[str, Any], email: str) -> Optional[Dict[str, A
     return body
 
 
+def plan_to_dict(plan: ZiflowPlan) -> Dict[str, Any]:
+    """A plan as plain JSON, to keep it in the database (``plan_from_dict``)."""
+    from dataclasses import asdict
+
+    return asdict(plan)
+
+
+def change_from_dict(d: Dict[str, Any]) -> StageChange:
+    names = {f for f in StageChange.__dataclass_fields__}
+    return StageChange(**{k: v for k, v in d.items() if k in names})
+
+
+def plan_from_dict(d: Dict[str, Any]) -> ZiflowPlan:
+    skip_names = {f for f in Skip.__dataclass_fields__}
+    return ZiflowPlan(
+        old_email=d.get("old_email") or "", new_email=d.get("new_email") or "",
+        changes=[change_from_dict(c) for c in d.get("changes") or []],
+        skipped=[Skip(**{k: v for k, v in s.items() if k in skip_names}) for s in d.get("skipped") or []],
+        kind=d.get("kind") or KIND_SWAP,
+    )
+
+
 def plan_reviewer_swap(
     proofs: Iterable[Dict[str, Any]],
     old_email: str,

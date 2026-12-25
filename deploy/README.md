@@ -237,12 +237,17 @@ app has since made in the database.
 
 - **Workers:** gunicorn always runs a small manager process plus at least
   one worker. The unit uses one worker with 4 threads, which is the
-  lowest-memory setup, and it must stay at one worker: test-run results
-  are held in that process's memory.
+  lowest-memory setup. Keep it at one: the Developer live log and the
+  sign-in limit are held in that process's memory.
+- **Background worker:** Apply, undo and Ziflow changes run in
+  `user-management-worker`, which reads them from the `jobs` table. A
+  restart or a closed page doesn't lose them. If it isn't running, changes
+  wait and the page says so. Its log lines are in Papertrail and
+  `journalctl -u user-management-worker`, not in the Developer live log.
 - **Port 5010** only listens on localhost. Keep it closed in the EC2
   security group; nginx on port 80 is the way in.
-- **Long applies:** nginx waits up to an hour for an Apply to finish
-  (`proxy_read_timeout 3600s`).
+- **Long searches:** nginx waits up to an hour for a search to finish
+  (`proxy_read_timeout 3600s`). An Apply no longer depends on this.
 - **HTTP only:** the shared password and session cookie travel
   unencrypted. The unit sets `SWAP_WEB_ALLOW_INSECURE_COOKIE=1` so sign-in
   works over HTTP. Add HTTPS (a domain plus a Let's Encrypt certificate),
@@ -254,8 +259,23 @@ app has since made in the database.
 cd /home/ubuntu/user-management
 git pull
 .venv/bin/pip install -r requirements.txt
-sudo systemctl restart user-management
+sudo systemctl restart user-management user-management-worker
 ```
+
+**First time with the background worker** (once): after `git pull`, install
+the worker, then the updated web service. The app creates its new tables.
+
+```bash
+sudo cp deploy/user-management-worker.service deploy/user-management.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now user-management-worker
+sudo systemctl restart user-management
+systemctl is-active user-management user-management-worker
+```
+
+Do this when nobody is mid-search or mid-Apply: the old version holds those
+in memory. To go back, remove `Environment=SWAP_JOB_WORKER=external` from
+the web service and restart it; the app then runs changes itself.
 
 If `deploy/healthcheck.sh` changed, run the `install` line from step 5 again.
 

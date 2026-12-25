@@ -3,26 +3,18 @@ the person to the Ziflow stages of the person they're added next to, and
 undoing a saved addition takes them off exactly those stages again."""
 import json
 
-import pytest
-
-from swap_assignee import web, ziflow_plan as zp, ziflow_runs
+from swap_assignee import web, ziflow_plan as zp
 from swap_assignee.cover_store import BATCH_TAB, CARD_TAB
 from swap_assignee.history_groups import change_mode, change_sentence, group_changes
 from swap_assignee.user_resolver import User
 
+from tests._fakes import post_job
 from tests.test_assign_mode import _assign_client, _card as _job_card, _role_field
 from tests.test_cover_undo import MemStore
 from tests.test_ziflow_plan import BOT, member, proof, stage
 from tests.test_ziflow_runs import FakeZiflow, _app, _wait
 
 KATE, ROBYN, JO = "kate@dydx.digital", "robyn@dydx.digital", "jo@dydx.digital"
-
-
-@pytest.fixture(autouse=True)
-def _clean():
-    ziflow_runs._reset_for_tests()
-    yield
-    ziflow_runs._reset_for_tests()
 
 
 def _stage(sid, who=KATE, status="in_progress", primary=KATE, **kw):
@@ -144,7 +136,7 @@ def test_coassign_adds_reviews_saves_them_and_undo_takes_them_off(monkeypatch):
 
     # Undo: the job card is gone from Pipefy, and the saved stages come off in Ziflow.
     monkeypatch.setattr(web, "fetch_card", lambda c, cid: None)
-    out = client.post("/api/covers/remove", json={"batch_id": "b1", "operator_email": "op@dydx.digital"}).get_json()
+    out = post_job(client, "/api/covers/remove", {"batch_id": "b1", "operator_email": "op@dydx.digital"})
     assert out["ziflow_total"] == 2 and out["ziflow_run_id"]
     undo = _wait(client, out["ziflow_run_id"])
     assert undo["kind"] == "remove" and undo["counts"]["done"] == 2
