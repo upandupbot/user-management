@@ -26,6 +26,7 @@ import os
 import re
 import secrets
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -288,9 +289,22 @@ class UserManagementPrefixMiddleware:
         return self.app(environ, start_response)
 
 
-def render_index_html(prefix: str, env_label: str = "") -> str:
-    """The page with this copy's URL prefix and, for non-live copies, a
-    banner naming the environment (e.g. "Staging")."""
+def running_version() -> str:
+    """The short commit of the code in this folder, "" when it isn't a git
+    checkout. Read at start, so it's the version running, not one pulled
+    since."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "--short=7", "HEAD"],
+            capture_output=True, text=True, timeout=5, check=True)
+        return out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def render_index_html(prefix: str, env_label: str = "", version: str = "") -> str:
+    """The page with this copy's URL prefix, its version in the footer and,
+    for non-live copies, a banner naming the environment (e.g. "Staging")."""
     label = html.escape(env_label.strip())
     banner = (
         f'<div class="env-banner" role="status"><b>{label}</b> &middot; '
@@ -302,6 +316,7 @@ def render_index_html(prefix: str, env_label: str = "") -> str:
         .replace("__APP_PREFIX__", prefix)
         .replace("__ENV_TITLE__", f"[{label}] " if label else "")
         .replace("__ENV_BANNER__", banner)
+        .replace("__VERSION__", f" &middot; Version {html.escape(version)}" if version else "")
     )
 
 
@@ -2001,7 +2016,7 @@ __ENV_BANNER__
 </main>
 
 <footer>
-  <div class="wrap"><b>Assignee Swap</b> &middot; User management tool for Slipstream &middot; Built by DYDX for Up&amp;Up group</div>
+  <div class="wrap"><b>Assignee Swap</b> &middot; User management tool for Slipstream &middot; Built by DYDX for Up&amp;Up group__VERSION__</div>
 </footer>
 
 <!-- Confirm modal -->
@@ -4625,7 +4640,8 @@ def _build_app(config_path: str, role: str = "web") -> Flask:
     # SWAP_ENV_LABEL (e.g. "Staging") puts a banner on the page so a test
     # copy can't be mistaken for the live tool. Empty on the live site.
     env_label = (os.environ.get("SWAP_ENV_LABEL") or "").strip()
-    index_html = render_index_html(url_prefix, env_label)
+    version = running_version()
+    index_html = render_index_html(url_prefix, env_label, version)
     # SWAP_PIPES replaces the board list (e.g. staging -> a test pipe only).
     pipe_override = pipes_from_env()
     if pipe_override is not None:
@@ -4772,7 +4788,25 @@ def _build_app(config_path: str, role: str = "web") -> Flask:
         # For deploy/healthcheck.sh. Deliberately touches nothing outside this
         # process (no Pipefy, no Sheet): it answers "is the app responding?",
         # so a Pipefy outage never triggers a pointless restart.
-        return jsonify({"ok": True, "uptime_seconds": int(time.time() - started_at)})
+        # deploy/autodeploy.sh reads `version` (did the new code start?) and
+        # `searches` (would a restart cut someone off?).
+        return jsonify({"ok": True, "uptime_seconds": int(time.time() - started_at),
+                        "version": version, "searches": searches["n"]})
+
+    searches = {"n": 0}
+    searches_lock = threading.Lock()
+
+    @app.after_request
+    def _count_search(resp: Response) -> Response:
+        """Searches are the streamed replies; each counts until it's closed."""
+        if resp.mimetype == "application/x-ndjson":
+            def _add(n: int) -> None:
+                with searches_lock:
+                    searches["n"] += n
+
+            _add(1)
+            resp.call_on_close(lambda: _add(-1))
+        return resp
 
     @app.get("/api/session")
     def api_session():
