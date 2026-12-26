@@ -1,0 +1,14 @@
+# Updates the live app when something new is merged to main. Run every 2
+# minutes by user-management-autodeploy.timer. Install steps:
+# deploy/README.md, "Automatic deploys".
+[Unit]
+Description=Deploy new merges to the user-management app
+After=network-online.target user-management.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+StateDirectory=user-management-autodeploy
+ExecStart=/usr/local/bin/user-management-autodeploy
+# A deploy cut off by this is picked up by the next run.
+TimeoutStartSec=15min

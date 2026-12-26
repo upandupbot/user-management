@@ -233,6 +233,58 @@ History should still show the team's past changes.
 to the Sheet between steps d and e. It's safe: it never undoes a change the
 app has since made in the database.
 
+## 7. Automatic deploys
+
+A timer checks GitHub every 2 minutes. When something new is merged to
+`main` and its tests have passed, the server pulls it, installs new
+requirements, restarts the app and worker, and checks the new version
+answers. If it doesn't, the server goes back to the version before and
+doesn't try that one again. Results go to Papertrail as `user-management`,
+and the running version is at the bottom of the page.
+
+**Before turning it on:** from then on, merging to `main` changes the live
+tool. In GitHub, under Settings > Branches, a repo admin should protect
+`main`: require a pull request and the `pytest` check.
+
+The live folder must be on `main`, up to date and have no edited files:
+
+```bash
+cd /home/ubuntu/user-management
+git status --short --untracked-files=no    # should print nothing
+sudo install -m 755 -o root -g root deploy/autodeploy.sh /usr/local/bin/user-management-autodeploy
+sudo user-management-autodeploy --check    # changes nothing; should say "Up to date"
+sudo cp deploy/user-management-autodeploy.service deploy/user-management-autodeploy.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now user-management-autodeploy.timer
+```
+
+**What it leaves for a person.** It says so once in Papertrail and waits:
+
+- The merge changes the live service or timer files, the nginx config, or
+  the scripts installed in `/usr/local/bin`. A merge can't change system
+  settings by itself. Follow "Updating by hand" below; later merges wait
+  until that's done.
+- The tests failed, or haven't finished after 20 minutes.
+- Someone edited files in the folder, or put it on another branch.
+
+It waits up to 30 minutes for searches in progress, because a restart cuts
+them off. An Apply carries on after the restart.
+
+| To | Run |
+|---|---|
+| See what it did | `sudo journalctl -u user-management-autodeploy -n 50 --no-pager` |
+| See what it would do now | `sudo user-management-autodeploy --check` |
+| Deploy now, without waiting for the timer | `sudo systemctl start user-management-autodeploy` |
+| Try a failed version again | `sudo user-management-autodeploy --retry` |
+| Pause | `sudo systemctl disable --now user-management-autodeploy.timer` |
+| Turn back on | `sudo systemctl enable --now user-management-autodeploy.timer` |
+
+To undo a deploy that works but isn't wanted, revert its pull request on
+GitHub and merge the revert. Going back by hand on the server doesn't last:
+the timer would put the newer version back.
+
+Staging isn't deployed automatically, because it can be on any branch.
+
 ## Notes
 
 - **Workers:** gunicorn always runs a small manager process plus at least
@@ -253,7 +305,9 @@ app has since made in the database.
   works over HTTP. Add HTTPS (a domain plus a Let's Encrypt certificate),
   then remove that line.
 
-## Updating
+## Updating by hand
+
+Needed before automatic deploys are on (step 7), or when one is held back.
 
 ```bash
 cd /home/ubuntu/user-management
@@ -277,7 +331,10 @@ Do this when nobody is mid-search or mid-Apply: the old version holds those
 in memory. To go back, remove `Environment=SWAP_JOB_WORKER=external` from
 the web service and restart it; the app then runs changes itself.
 
-If `deploy/healthcheck.sh` changed, run the `install` line from step 5 again.
+If service or timer files changed, `sudo cp` them to `/etc/systemd/system/`
+and run `sudo systemctl daemon-reload` before the restart. If
+`deploy/healthcheck.sh` or `deploy/autodeploy.sh` changed, run its `install`
+line from step 5 or 7 again.
 
 Run these from inside `/home/ubuntu/user-management`; `git pull` and the
 `deploy/` paths only work there.

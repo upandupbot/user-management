@@ -162,10 +162,11 @@ STAGING banner.
    ```
 
 3. Try it at `/user-management-staging/`.
-4. Happy? Merge the PR, then update the live copy:
+4. Happy? Merge the PR. With automatic deploys on (README step 7), live
+   updates itself within a few minutes of the tests passing. Otherwise:
 
    ```bash
-   cd /home/ubuntu/user-management && git pull && .venv/bin/pip install -r requirements.txt && sudo systemctl restart user-management
+   cd /home/ubuntu/user-management && git pull && .venv/bin/pip install -r requirements.txt && sudo systemctl restart user-management user-management-worker
    ```
 
 5. Put staging back on `main` so it matches live until the next test:

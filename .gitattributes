@@ -1,0 +1,2 @@
+# Scripts run on the Linux server: keep LF line endings on Windows too.
+*.sh text eol=lf
